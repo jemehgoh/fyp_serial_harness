@@ -1,4 +1,4 @@
-"""Command line: tikuharness {build,load,reset,hello,image}.
+"""Command line: tikuharness {build,load,load-model,reset,hello,image}.
 
 The full evaluation run (testcases, COCO, reports) belongs to the caller
 (Script 2); these commands cover bring-up and checking a board by hand.
@@ -53,7 +53,13 @@ def cmd_load(cfg, args) -> int:
     image = args.image
     if args.manifest:
         image = board_mod.read_manifest(args.manifest)["image"]
-    b.load(image, model_blob=args.with_model)
+    b.load(image)
+    return 0
+
+
+def cmd_load_model(cfg, args) -> int:
+    board_mod.Board(cfg).load_model(args.blob)
+    print("model written; power-cycle the board before the next firmware load")
     return 0
 
 
@@ -152,14 +158,16 @@ def main(argv=None) -> int:
     p.add_argument("--extra-cflags")
     p.set_defaults(fn=cmd_build)
 
-    p = sub.add_parser("load", help="load the harness (and optionally the model)")
+    p = sub.add_parser("load", help="load the harness firmware (not the model)")
     g = p.add_mutually_exclusive_group(required=True)
     g.add_argument("--image", type=Path)
     g.add_argument("--manifest", type=Path)
-    p.add_argument("--with-model", type=Path, metavar="BLOB",
-                   help="also write BLOB to the NOR model slot (needs a "
-                        "power-cycle before the firmware load)")
     p.set_defaults(fn=cmd_load)
+
+    p = sub.add_parser("load-model", help="write the model to the NOR slot "
+                       "(then power-cycle the board before `load`)")
+    p.add_argument("blob", type=Path, help="the relocatable model (network_rel.bin)")
+    p.set_defaults(fn=cmd_load_model)
 
     p = sub.add_parser("reset", help="SWD reset (the board then waits in DFU)")
     p.set_defaults(fn=cmd_reset)

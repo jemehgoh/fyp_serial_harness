@@ -1,39 +1,40 @@
 #!/usr/bin/env bash
-# Load the harness and leave the board running it.
+# Load the harness firmware and leave the board running it.
 #
-#   load.sh IMAGE [MODEL_BLOB]
+#   load.sh IMAGE
 #
 # IMAGE is the signed firmware (main.signed.bin).  It runs from RAM: the board
-# is reset into the boot ROM over SWD (dev-boot switches), then the image is
-# downloaded and started over USB DFU (the board's USB1 cable).  Any later
-# reset loses it, so recovery means running this script again.
+# is reset into the boot ROM over SWD, then the image is downloaded and
+# started over USB DFU (the board's USB1 cable, boot switches in the DFU
+# position).  Any later reset loses it, so recovery means running this script
+# again.
 #
-# MODEL_BLOB, if given, is first written to the NOR model slot through the
-# DK's external loader.  After that session the board usually drops out of
-# USB DFU until it is power-cycled; the script then stops with exit status 3.
-# Flash the model once, power-cycle, and load the firmware without it.
+# This script never writes the model.  That is load_model.sh, a separate step:
+# after a model write the board drops out of USB DFU until it is power-cycled.
 #
-# Exit status 0 only when the DFU download completed.
+# Exit status 0 only when the DFU download completed; 3 when no DFU device
+# is present.
 here=$(cd "$(dirname "$0")" && pwd)
 source "$here/common.sh"
 
-[ $# -ge 1 ] || { echo "usage: $0 IMAGE [MODEL_BLOB]" >&2; exit 2; }
+[ $# -eq 1 ] || { echo "usage: $0 IMAGE" >&2; exit 2; }
 image=$1
-model=${2:-}
 [ -f "$image" ] || { echo "load.sh: no image $image" >&2; exit 2; }
 
-if [ -n "$model" ]; then
-    [ -f "$model" ] || { echo "load.sh: no model blob $model" >&2; exit 2; }
-    "$PROG" -c port=SWD mode=HOTPLUG -el "$DK_LOADER" -hardRst \
-        -w "$model" "$MODEL_ADDR" -v
-fi
-
 "$PROG" -c port=SWD mode=UR -hardRst
-sleep 8
 
-if "$PROG" -l usb | grep -q "No STM32 device in DFU mode"; then
-    echo "load.sh: no USB DFU device; check the USB1 cable and the boot" \
-         "switches, or power-cycle the board" >&2
+# The boot ROM's DFU device takes a few seconds to enumerate after the reset.
+found=0
+for _ in $(seq 1 15); do
+    sleep 2
+    if ! "$PROG" -l usb | grep -q "No STM32 device in DFU mode"; then
+        found=1
+        break
+    fi
+done
+if [ "$found" -ne 1 ]; then
+    echo "load.sh: no USB DFU device after 30 s; check the USB1 cable and the" \
+         "boot switches, or power-cycle the board" >&2
     exit 3
 fi
 

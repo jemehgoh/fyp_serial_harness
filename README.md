@@ -61,11 +61,28 @@ argument list and never through PowerShell, which strips embedded quotes.
   `n_features` and the required `build_flags`. `session.Expect.from_manifest`
   turns the manifest into the HELLO checks. `fw_git_sha` is not checked.
   Changing the flags causes a full rebuild of about 2.5 min.
-- **Load** (`tikuharness load --manifest …`) resets the board over SWD into
-  the boot ROM, then downloads and starts the image over USB DFU. This needs
-  the USB1 cable and the dev-boot switches. `--with-model BLOB` first writes
-  the model to the NOR slot. After that the board usually needs a power-cycle
-  before DFU works again, and `load.sh` exits with status 3.
+- **Load** (`tikuharness load --manifest …`) loads the firmware only: it
+  resets the board over SWD into the boot ROM, then downloads and starts the
+  image over USB DFU. DFU needs the USB1 cable and the boot switches in the
+  DFU position (with dev boot no DFU device appears and `load.sh` stops with
+  status 3).
+- **Load model** (`tikuharness load-model network_rel.bin`) is a separate
+  step, never part of `load`. It writes the model to the NOR slot and verifies
+  it (about 40 s). It first resets the board into the boot ROM, because the
+  external loader can't write while the harness is running. It's needed only
+  when the model changes, since the model survives resets. Afterwards the
+  harness is gone and the board usually needs a **power-cycle** before DFU
+  works again, so run `load` after that.
+
+  Tested 2026-12-09: after a power-cycle `load-model` wrote the model and
+  verified it (34 s; a NOR readback matched the file's CRC). After it, `load`
+  found no DFU device in 30 s, on two tries, so a power-cycle is needed
+  before `load`, as said above.
+
+  **Known problem:** the external loader failed every read and erase while
+  the boot ROM's USB DFU device was present (the state right after a
+  successful `load`). So run `load-model` from a power-cycled board, not
+  straight after `load`. The cause isn't understood.
 - **Reset** (`tikuharness reset`) does an SWD reset.
 
 **The firmware doesn't survive a reset.** It runs from RAM, so any reset
@@ -131,7 +148,6 @@ Last run (2026-12-09): 11 + 9 + 7 + 9 tests pass (one skipped without
 
 ## Not done yet
 
-- `load --with-model` (writing the NOR model slot) is untested.
 - The results log has been tested on files only, not in a real run.
 - `Session` doesn't yet handle a boot `HELLO` that arrives in the middle of an
   image on the board: that path (`BoardRebooted`) is untested.

@@ -139,19 +139,24 @@ class Board:
 
     # --- load / reset ---------------------------------------------------
 
-    def load(self, image: Optional[Path] = None,
-             model_blob: Optional[Path] = None) -> None:
-        """Program the board and leave it running the harness.
+    def load(self, image: Optional[Path] = None) -> None:
+        """Load the firmware and leave the board running the harness.
 
-        With model_blob the NOR model slot is written first; the board then
-        usually needs a power-cycle before DFU works again (load.sh exits 3)."""
+        Does not touch the model: that is load_model(), a separate step."""
         image = Path(image or self.image or "")
         if not image.is_file():
             raise BoardError("no firmware image to load: %s" % image)
-        args = [image.resolve().as_posix()]
-        if model_blob:
-            args.append(Path(model_blob).resolve().as_posix())
-        self._run("load.sh", *args)
+        self._run("load.sh", image.resolve().as_posix())
+
+    def load_model(self, model_blob: Path) -> None:
+        """Write the model to the NOR slot (verified).
+
+        The harness is gone afterwards and the board usually needs a
+        power-cycle before load() can use DFU."""
+        model_blob = Path(model_blob)
+        if not model_blob.is_file():
+            raise BoardError("no model blob: %s" % model_blob)
+        self._run("load_model.sh", model_blob.resolve().as_posix())
 
     def reset(self) -> None:
         """SWD reset.  The RAM-loaded harness is lost: follow with load()."""
