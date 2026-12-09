@@ -1,0 +1,84 @@
+// Host-side representation of the serial harness data (harness_protocol.md,
+// Appendix C).  This is NOT the wire format: protobuf bytes never go over the
+// serial link.  src/tikuharness/codec.py maps the wire structs onto these
+// messages.  Regenerate the Python module with scripts/gen_proto.py.
+syntax = "proto3";
+package harness.v1;
+
+message Hello {
+  bytes  fw_git_sha    = 1;   // 20 bytes; logged, not checked
+  uint32 model_crc     = 2;
+  uint32 build_flags   = 3;
+  uint32 cpu_hz        = 4;
+  uint32 npu_hz        = 5;
+  uint32 in_width      = 6;
+  uint32 in_height     = 7;
+  uint32 in_channels   = 8;   // always 3
+  uint32 in_format     = 9;   // always 1 = INT8_RGB_PLANAR
+  uint32 max_det       = 10;
+  float  in_scale      = 11;
+  sint32 in_zero_point = 12;
+  uint32 prof_overhead = 13;
+  uint32 n_features    = 14;
+  uint32 n_regions     = 15;
+}
+
+message Config {
+  float  score_floor_eval   = 1;
+  float  score_floor_deploy = 2;
+  float  nms_iou            = 3;
+  uint32 max_det            = 4;
+  bool   profile            = 5;
+  bool   return_features    = 6;
+  bool   run_discriminator  = 7;
+  uint32 rx_timeout_ms      = 8;
+}
+
+message Timing {
+  uint32 cpu_hz          = 1;
+  uint32 npu_hz          = 2;
+  uint32 cyc_npu         = 3;
+  uint32 cyc_nms         = 4;
+  uint32 cyc_feat        = 5;
+  uint32 cyc_disc        = 6;
+  uint32 cyc_crop        = 7;
+  uint32 tim_npu         = 8;    // reference timer ticks over REGION_NPU
+  uint32 tim_hz          = 9;    // reference timer rate; 0 = no cross-check
+  uint32 irq_npu         = 10;   // unexpected interrupts; unknown unless HELLO.build_flags bit 3
+  uint32 valid_mask      = 11;
+}
+
+message Detection {
+  float  x1 = 1; float y1 = 2; float x2 = 3; float y2 = 4;   // model-input pixels
+  float  score = 5;
+  uint32 cls   = 6;                                         // model class index
+}
+
+message Result {
+  uint32 image_id         = 1;
+  bool   det_truncated    = 2;
+  repeated Detection dets = 3;
+  repeated float features = 4;
+  bool   disc_valid       = 5;
+  float  disc_score       = 6;
+  Timing timing           = 7;
+}
+
+message ImageRecord {          // one per image in the results log
+  uint32 image_id = 1;
+  Result result   = 2;         // absent when the image failed
+  uint32 retries  = 3;
+  uint32 row      = 4;         // row of the testcase (testcase_index.csv); with image_id, the resume key
+  string failure  = 5;         // why the image failed; empty on success
+  // Host-only: the preprocessing transform, used to map boxes back to the original image
+  float  scale    = 10;
+  float  pad_x    = 11;
+  float  pad_y    = 12;
+}
+
+message RunHeader {            // first record in the results log
+  Hello  hello       = 1;
+  Config config      = 2;
+  string run_id      = 3;
+  string started_utc = 4;
+}

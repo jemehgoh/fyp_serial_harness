@@ -1,0 +1,22 @@
+# Copy to harness.toml (gitignored) and adjust.  Relative paths are relative
+# to this file.
+
+[board]
+port = "COM7"          # ST-LINK V3 virtual COM port
+baud = 921600
+
+[paths]
+tiku_root = ".."                          # the tikuOS checkout this repo sits in
+bash = "C:/msys64/usr/bin/bash.exe"       # MSYS2 bash: make is only on PATH there
+msystem = "MINGW64"
+# MSYS-style path to STM32_Programmer_CLI and its ExternalLoader folder;
+# leave out for the scripts' default.
+# stm32_cube = "/c/Program Files/STMicroelectronics/STM32Cube/STM32CubeProgrammer/bin"
+build_dir = "build"                       # firmware images and manifests
+
+[timeouts]             # seconds (section 9 of harness_protocol.md)
+hello = 0.5
+ack = 0.5
+ready = 0.5
+result = 10.0
+boot = 30.0            # boot HELLO after a reload

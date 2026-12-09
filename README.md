@@ -1,0 +1,115 @@
+# tikuharness: host side of the STM32N6 serial harness
+
+Python package for the host PC end of the serial harness protocol
+(`harness_protocol.md` in tikuOS, protocol version 2). It talks to the
+STM32N6570-DK running the harness build (`apps/stm32n6/stm32n6570_dk_harness.c`).
+The package sends int8 planar tensors and receives detections and per-region
+cycle counts.
+
+This repo is cloned into `host/` inside the tikuOS checkout and versioned
+separately; tikuOS ignores the folder. It doesn't depend on the tikuOS
+Makefile. Its scripts call the existing build line and the programmer CLI.
+Its only other link to tikuOS is `apps/stm32n6/harness_proto.h`, which
+`tests/test_layout.py` checks the codec against.
+
+## Scope
+
+`tikuharness` covers the protocol: the codec, the transport, the session with
+the recovery rules, board control, timing reduction and the results log. The
+evaluation run (testcases, COCO mapping, AP, reports) belongs to the caller,
+which imports this package.
+
+| Module | What it does | Protocol section |
+|---|---|---|
+| `wire.py` | Structs, constants, CRC, packet packing, RESULT decoding | 2, 4, 5, App. A/B |
+| `transport.py` | Serial port, magic sync, CRC-checked packet reader | 3, 7.3 |
+| `session.py` | Connect and compatibility checks, CONFIG, one image, recovery | 9.1–9.4 |
+| `board.py` | Runs `scripts/*.sh`; reads the model input from `network_c_info.json`; writes the build manifest | — |
+| `tensor.py` | NHWC/CHW → planar int8, the uint8 quantisation table, `.npz` header peek | 6 |
+| `timing.py` | Cycles → µs minus overhead, reference-timer cross-check, IRQ flags | 8.2 |
+| `codec.py`, `records.py` | Wire ↔ protobuf, the `results.pb` log with resume | 9.5, App. C |
+
+## Setup
+
+```
+cd host
+pip install -e .            # add [images] for PNG/JPEG input
+copy harness.toml.example harness.toml     # then set port and paths
+python -m unittest discover -s tests
+```
+
+`tests/test_layout.py` compiles `harness_proto.h` against the codec's
+offsets with `arm-none-eabi-gcc -fsyntax-only` (from STM32CubeCLT). It is
+skipped if the compiler or the header is missing. Set `TIKU_ROOT` if `host/`
+isn't inside the tikuOS checkout.
+
+`src/tikuharness/pb/harness_pb2.py` is generated and committed. After you
+change `proto/harness.proto`, run `pip install -e .[dev]` and then
+`python scripts/gen_proto.py`.
+
+## Board scripts
+
+`scripts/build.sh`, `load.sh` and `reset.sh` run in an MSYS2 MINGW64 login
+shell, because make is only on PATH there. `board.Board` calls them with an
+argument list and never through PowerShell, which strips embedded quotes.
+
+- **Build** (`tikuharness build --c-info … --model-blob … [--max-det N]`)
+  builds `main.signed.bin` with `HS_MODEL_CRC` set to the CRC-32 of the model
+  blob, and with `HS_MAX_DET` set if `--max-det` is given. It writes
+  `build/model_<crc>/harness_manifest.json`, which contains `model_crc`, the
+  input W/H/scale/zero point (from `network_c_info.json`), `max_det`,
+  `n_features` and the required `build_flags`. `session.Expect.from_manifest`
+  turns the manifest into the HELLO checks. `fw_git_sha` is not checked.
+  Changing the flags causes a full rebuild of about 2.5 min.
+- **Load** (`tikuharness load --manifest …`) resets the board over SWD into
+  the boot ROM, then downloads and starts the image over USB DFU. This needs
+  the USB1 cable and the dev-boot switches. `--with-model BLOB` first writes
+  the model to the NOR slot. After that the board usually needs a power-cycle
+  before DFU works again, and `load.sh` exits with status 3.
+- **Reset** (`tikuharness reset`) does an SWD reset.
+
+**The firmware doesn't survive a reset.** It runs from RAM, so any reset
+leaves the board in DFU mode without the harness. To the session, "reset the
+board" (§9.4) therefore means `Board.reload()`, which runs the full load
+again (about 45 s, measured) and then waits for the boot HELLO. The model in NOR
+survives a reset.
+
+Never send a serial break: the ST-LINK resets the board on a break.
+
+## Using it from a run script
+
+```python
+from tikuharness import board, session, tensor, wire, codec, records, timing
+from tikuharness.config import HostConfig
+from tikuharness.transport import Transport
+
+cfg = HostConfig.load()
+b = board.Board(cfg, log_path="logs/model.log")
+m = b.build(c_info, model_blob, max_det=100)
+b.load()
+s = session.Session(Transport.open(cfg.port, cfg.baud), reload=b.reload)
+hello = s.connect(session.Expect.from_manifest(m))      # raises Incompatible
+s.configure(wire.Config.make(0.001, 0.5, 0.45, 100, profile=True))
+table = tensor.quant_table(hello.in_scale, hello.in_zero_point)   # x = p for the COCO model
+out = s.run_image_recovering(image_id, tensor.to_wire(sample, "HWC", table))
+```
+
+`run_image_recovering` returns an `ImageOutcome`, which holds either a result
+or a failure reason. It raises `AbortRun` on host bugs (`BAD_SHAPE`,
+`BAD_FORMAT`, `BAD_LEN`, `BAD_CONFIG`, …) or when the board can't be
+recovered.
+
+## Not done yet
+
+- The bring-up checks in tikuOS `tools/harness_probe.py` (r3, r5, r6) haven't
+  been ported here as on-board tests.
+- Tested on the board (2026-12-09): `build`, `load`, `reset`, `hello`
+  and `image` work, and `Session` recovers by itself from a reset (reload,
+  boot HELLO, `CONFIG`). Not tried on the board: the `ERROR` retry paths
+  (`TENSOR_CRC`, `RX_TIMEOUT`, `NPU_FAIL`), `load --with-model`, and the
+  results log in a real run.
+- `HELLO.npu_hz` is 0 and `cpu_hz` reads about 150 MHz: firmware issues, not
+  host issues.
+- `HELLO.model_crc` is the compiled-in `HS_MODEL_CRC`, not a CRC of the blob
+  actually in NOR. It shows which model the build was made for, not what was
+  flashed.
