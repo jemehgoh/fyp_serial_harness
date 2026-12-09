@@ -287,8 +287,16 @@ class Session:
 
     # --- 9.3 one image --------------------------------------------------
 
-    def run_image(self, image_id: int, tensor: bytes) -> wire.Result:
-        """IMAGE_HDR, READY, tensor, RESULT.  No retries."""
+    def run_image(self, image_id: int, tensor: bytes, *, inject: int = 0,
+                  tensor_crc: Optional[int] = None,
+                  send_bytes: Optional[int] = None,
+                  width: Optional[int] = None) -> wire.Result:
+        """IMAGE_HDR, READY, tensor, RESULT.  No retries.
+
+        The keyword arguments exist for the board tests, to send a faulty
+        request on purpose: a wrong tensor_crc, only the first send_bytes of
+        the tensor, a wrong width, or a firmware fault injection kind in
+        IMAGE_HDR.reserved (debug builds only)."""
         h = self.hello
         if h is None:
             raise HarnessError("not connected")
@@ -297,6 +305,11 @@ class Session:
                            (len(tensor), h.tensor_len))
         seq = self.next_seq()
         ih = wire.ImgHdr.for_tensor(image_id, h.in_width, h.in_height, tensor)
+        ih.reserved = inject
+        if tensor_crc is not None:
+            ih.tensor_crc = tensor_crc
+        if width is not None:
+            ih.width = width
         self.t.send_packet(wire.Msg.IMAGE_HDR, seq, ih.pack())
         # The first tensor byte must arrive within rx_timeout_ms of IMAGE_HDR
         # (7.1), so READY's wait must stay well below that in practice.
@@ -304,7 +317,7 @@ class Session:
         rdy = wire.Ready.unpack(pkt.payload)
         if (rdy.image_id, rdy.tensor_len) != (image_id, len(tensor)):
             raise HarnessError("READY echoes %r" % rdy)
-        self.t.send_tensor(tensor)
+        self.t.send_tensor(tensor if send_bytes is None else tensor[:send_bytes])
         pkt = self._await(seq, wire.Msg.RESULT, self.to.result)
         res = wire.decode_result(pkt.payload)
         if res.hdr.image_id != image_id:
@@ -346,15 +359,23 @@ class Session:
         self._after_reboot(hello)
 
     def run_image_recovering(self, image_id: int, tensor: bytes,
-                             max_retries: int = 2) -> ImageOutcome:
+                             max_retries: int = 2,
+                             faults: Optional[Callable[[int], dict]] = None
+                             ) -> ImageOutcome:
         """run_image with the 9.4 rules.  Failure is returned, not raised,
-        except AbortRun (host bug, or a board that can't be brought back)."""
+        except AbortRun (host bug, or a board that can't be brought back).
+
+        faults, for the board tests, maps the attempt number (0 for the
+        first) to the keyword arguments of run_image for that attempt."""
         out = ImageOutcome(image_id)
         reloaded = False
+        attempt = -1
         while True:
             why = ""
+            attempt += 1
             try:
-                out.result = self.run_image(image_id, tensor)
+                out.result = self.run_image(
+                    image_id, tensor, **(faults(attempt) if faults else {}))
                 return out
             except DeviceError as e:
                 why = str(e)

@@ -99,15 +99,42 @@ or a failure reason. It raises `AbortRun` on host bugs (`BAD_SHAPE`,
 `BAD_FORMAT`, `BAD_LEN`, `BAD_CONFIG`, …) or when the board can't be
 recovered.
 
+## Board tests (`hw/`)
+
+These need a DK with the harness firmware. They are the cases of tikuOS
+`tools/harness_probe.py` (r3, r5, r6), rewritten on this package, plus tests
+of the session's retry paths. They skip unless `TIKU_HW_PORT` is set.
+
+```
+set TIKU_HW_PORT=COM7
+set TIKU_HW_MANIFEST=build\model_44ea2eca\harness_manifest.json
+set PYTHONPATH=src
+python -m unittest discover -s hw -v
+```
+
+| File | Build | Covers |
+|---|---|---|
+| `test_idle.py` | normal | framing, CRC and version errors, `CONFIG` validation, receive timeout (r3) |
+| `test_images.py` | normal | full image, profiling off, aborts, corrupted tensor, rejected headers, soak (r5) |
+| `test_session.py` | normal | `TENSOR_CRC` and `RX_TIMEOUT` retried, retries running out, host-bug abort, resync, wrong-seq drop, manifest check |
+| `test_faults.py` | **debug** | baud mismatch, receiver overrun, injected DMA faults (r6); `INTERNAL` error → reload → retry |
+
+The debug build is
+`tikuharness build … --extra-cflags "-DHS_DEBUG_STATS=1 -DHS_FAULT_INJECT=1" --out build/debug`
+(a full rebuild, then `load --manifest build/debug/harness_manifest.json`).
+On a normal build the fault tests skip. `TIKU_HW_NPU_KILL=1` also runs the
+test that leaves the NPU marked dead; reload afterwards. `TIKU_HW_IMAGE` takes
+a photo, so `test_images` can check that detections come back.
+
+Last run (2026-12-09): 11 + 9 + 7 + 9 tests pass (one skipped without
+`TIKU_HW_NPU_KILL`; it also passed on its own).
+
 ## Not done yet
 
-- The bring-up checks in tikuOS `tools/harness_probe.py` (r3, r5, r6) haven't
-  been ported here as on-board tests.
-- Tested on the board (2026-12-09): `build`, `load`, `reset`, `hello`
-  and `image` work, and `Session` recovers by itself from a reset (reload,
-  boot HELLO, `CONFIG`). Not tried on the board: the `ERROR` retry paths
-  (`TENSOR_CRC`, `RX_TIMEOUT`, `NPU_FAIL`), `load --with-model`, and the
-  results log in a real run.
+- `load --with-model` (writing the NOR model slot) is untested.
+- The results log has been tested on files only, not in a real run.
+- `Session` doesn't yet handle a boot `HELLO` that arrives in the middle of an
+  image on the board: that path (`BoardRebooted`) is untested.
 - `HELLO.npu_hz` is 0 and `cpu_hz` reads about 150 MHz: firmware issues, not
   host issues.
 - `HELLO.model_crc` is the compiled-in `HS_MODEL_CRC`, not a CRC of the blob
