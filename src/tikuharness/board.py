@@ -8,6 +8,7 @@ embedded quotes and drops make variables.
 from __future__ import annotations
 
 import datetime as _dt
+import importlib.util
 import json
 import logging
 import os
@@ -23,6 +24,19 @@ log = logging.getLogger(__name__)
 
 MANIFEST_NAME = "harness_manifest.json"
 DEFAULT_MAX_DET = 15            # HS_MAX_DET = EDGE_PP_MAX_OUT - 1 in the firmware
+# The head: three grids at strides 8, 16 and 32 of the square input, 85 values
+# per cell (edge_postprocess.h).
+STRIDES = (8, 16, 32)
+ROW_VALUES = 85
+
+
+def edge_pp_rows(size: int) -> int:
+    """Output rows of a model with this input side (edge_pp_rows in the
+    firmware): 192 -> 756, 256 -> 1344, 320 -> 2100."""
+    if size < STRIDES[-1] or size % STRIDES[-1]:
+        raise ValueError("input size %r is not a positive multiple of %d"
+                         % (size, STRIDES[-1]))
+    return sum((size // s) ** 2 for s in STRIDES)
 
 
 class BoardError(RuntimeError):
@@ -55,12 +69,64 @@ def model_input(c_info_path: Path) -> dict:
     n, c, h, w = buf["shape"]
     if (n, c) != (1, 3):
         raise BoardError("model input shape %r" % (buf["shape"],))
+    if h != w:
+        raise BoardError("model input is %dx%d; the decoder needs a square "
+                         "input" % (w, h))
+    try:
+        rows = edge_pp_rows(w)
+    except ValueError as e:
+        raise BoardError("model input: %s" % e) from None
+    if len(graph["outputs"]) != 1:
+        raise BoardError("model has %d outputs" % len(graph["outputs"]))
+    out = next(b for b in info["buffers"] if b["id"] == graph["outputs"][0])
+    if list(out["shape"]) != [1, rows, ROW_VALUES]:
+        raise BoardError("model output shape %r, expected %r for a %d input"
+                         % (out["shape"], [1, rows, ROW_VALUES], w))
     q = buf["intq"]
     if len(q["scales"]) != 1 or len(q["offsets"]) != 1:
         raise BoardError("model input is quantised per channel")
     return {"in_width": w, "in_height": h, "in_scale": float(q["scales"][0]),
             "in_zero_point": int(q["offsets"][0]),
-            "tensor_len": buf["size_bytes"]}
+            "n_rows": rows, "tensor_len": buf["size_bytes"]}
+
+
+MODEL_HEADER = Path("arch/stm32n6/tiku_n6_model_manifest.h")
+MODEL_NAME = "network_rel.bin"        # the one name the firmware's store knows
+
+
+def write_model_header(tiku_root: Path, model_blob: Path,
+                       header: Optional[Path] = None) -> bool:
+    """Make the firmware's compiled-in model manifest describe model_blob.
+
+    The firmware checks the model in the NOR slot against the length and CRC in
+    arch/stm32n6/tiku_n6_model_manifest.h (generated, git-ignored) and refuses
+    anything else (model setup fails with an IO error, -10), so the header has
+    to be that of the model being loaded.  It is written with the tikuOS
+    packer's own validator and writer (tools/npu/stm32n6_relpack.py), in the
+    default XIP load mode.  Returns True if the file changed (the build then
+    recompiles what depends on it); an unchanged header is not touched."""
+    tiku_root = Path(tiku_root)
+    packer = tiku_root / "tools" / "npu" / "stm32n6_relpack.py"
+    header = Path(header) if header else tiku_root / MODEL_HEADER
+    if not packer.exists():
+        raise BoardError("no %s; set paths.tiku_root in harness.toml" % packer)
+    spec = importlib.util.spec_from_file_location("stm32n6_relpack", packer)
+    relpack = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(relpack)
+    try:
+        meta = relpack.validate(Path(model_blob).read_bytes(), "xip")
+    except ValueError as e:
+        raise BoardError("%s: %s" % (model_blob, e)) from None
+    text = relpack.manifest_header(meta, MODEL_NAME)
+    old = header.read_text(encoding="utf-8") if header.exists() else None
+    if old == text:
+        return False
+    header.parent.mkdir(parents=True, exist_ok=True)
+    with open(header, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+    log.info("wrote %s for model crc 0x%08x (%d bytes)", header,
+             meta["crc32"], meta["bytes"])
+    return True
 
 
 def read_manifest(path: Path | str) -> dict:
@@ -101,12 +167,17 @@ class Board:
         """Build the harness for this model and write the manifest.
 
         The firmware reads the model from the NOR slot at run time; only its
-        CRC and max_det are compiled in."""
+        CRC, max_det and the candidate buffer size (one slot per output row of
+        this model, so the deployed list is always the start of the eval list)
+        are compiled in.  A build is therefore tied to one input size.  The
+        firmware's model manifest header is rewritten from the blob first."""
         c_info, model_blob = Path(c_info), Path(model_blob)
         inp = model_input(c_info)
         crc = file_crc32(model_blob)
+        header_changed = write_model_header(self.cfg.tiku_root, model_blob)
         out_dir = Path(out_dir or self.cfg.build_dir / ("model_%08x" % crc))
-        flags = ["-DHS_MODEL_CRC=0x%08XUL" % crc]
+        flags = ["-DHS_MODEL_CRC=0x%08XUL" % crc,
+                 "-DEDGE_PP_MAX_CAND=%d" % inp["n_rows"]]
         if max_det is not None and max_det != DEFAULT_MAX_DET:
             flags += ["-DHS_MAX_DET=%d" % max_det,
                       "-DEDGE_PP_MAX_OUT=%d" % (max_det + 1)]
@@ -120,6 +191,7 @@ class Board:
             "created_utc": _dt.datetime.now(_dt.timezone.utc).isoformat(),
             "model_crc": crc,
             "model_blob": str(model_blob.resolve()),
+            "model_header_rewritten": header_changed,
             "c_info": str(c_info.resolve()),
             **inp,
             "max_det": max_det if max_det is not None else DEFAULT_MAX_DET,

@@ -14,7 +14,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tikuharness import wire
+from tikuharness import board, wire
 
 HOST = Path(__file__).resolve().parents[1]
 TIKU_ROOT = Path(os.environ.get("TIKU_ROOT", HOST.parent))
@@ -31,6 +31,7 @@ CONSTANTS = {"PROTO_MAGIC": wire.MAGIC, "PROTO_VERSION": wire.PROTO_VERSION,
              "CFG_FLAG_FEATURES": wire.CFG_FLAG_FEATURES,
              "CFG_FLAG_DISC": wire.CFG_FLAG_DISC,
              "RES_STATUS_TRUNC": wire.RES_STATUS_TRUNC,
+             "RES_STATUS_DEPLOY_DIFFERS": wire.RES_STATUS_DEPLOY_DIFFERS,
              "RES_FLAG_DISC_VALID": wire.RES_FLAG_DISC_VALID,
              "BUILD_FLAG_PROFILING": wire.BUILD_FLAG_PROFILING,
              "BUILD_FLAG_DISC": wire.BUILD_FLAG_DISC,
@@ -40,12 +41,20 @@ CONSTANTS = {"PROTO_MAGIC": wire.MAGIC, "PROTO_VERSION": wire.PROTO_VERSION,
 
 def c_source() -> str:
     lines = ['#include <stddef.h>', '#include "harness_proto.h"',
+             '#include "edge_postprocess.h"',
              '#define CHECK(e, m) _Static_assert(e, m)']
     for cls, size in wire.STRUCTS.items():
         if cls is wire.ResultHdr:
             continue
         lines.append('CHECK(sizeof(%s) == %d, "sizeof %s");' %
                      (cls.C_NAME, cls.size(), cls.C_NAME))
+    # edge_postprocess.h: the row count of the decoder's head, per input side
+    for size in range(32, 641, 32):
+        lines.append('CHECK(EDGE_PP_ROWS_FOR(%d) == %d, "EDGE_PP_ROWS_FOR(%d)");'
+                     % (size, board.edge_pp_rows(size), size))
+    lines.append('CHECK(EDGE_PP_SIZE_OK(192) && EDGE_PP_SIZE_OK(320), "ok");')
+    lines.append('CHECK(!EDGE_PP_SIZE_OK(0) && !EDGE_PP_SIZE_OK(200) && '
+                 '!EDGE_PP_SIZE_OK(16), "bad");')
     for cls in wire.STRUCTS:
         for name, off in cls.offsets().items():
             lines.append('CHECK(offsetof(%s, %s) == %d, "%s.%s");' %

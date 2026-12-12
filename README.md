@@ -1,7 +1,7 @@
 # tikuharness: host side of the STM32N6 serial harness
 
 Python package for the host PC end of the serial harness protocol
-(`harness_protocol.md` in tikuOS, protocol version 2). It talks to the
+(`harness_protocol.md` in tikuOS, protocol version 3). It talks to the
 STM32N6570-DK running the harness build (`apps/stm32n6/stm32n6570_dk_harness.c`).
 The package sends int8 planar tensors and receives detections and per-region
 cycle counts.
@@ -46,6 +46,117 @@ isn't inside the tikuOS checkout.
 `src/tikuharness/pb/harness_pb2.py` is generated and committed. After you
 change `proto/harness.proto`, run `pip install -e .[dev]` and then
 `python scripts/gen_proto.py`.
+
+## Image runs (`tikuharness.evalrun`)
+
+For an evaluation run over a testcase folder (COCO val2017 inputs already
+preprocessed into an `.npz`). Install with `pip install -e .[eval]`.
+
+| Module | What it does |
+|---|---|
+| `dataset.py` | `Testcase`: rows joined from `testcase_index.csv`, `transform_params.csv` and `image_manifest.csv`; the inputs memory-mapped from the `.npz`; `wire_tensor(row)` gives the planar int8 bytes to send; `stratified_sample(per_bin, seed)` with weights; `check_against_hello` |
+| `geometry.py` | model-input ↔ original-image box maps (scale and pad), COCO category table, device detections → COCO result dicts |
+| `npz.py` | memory map of one array of an uncompressed `.npz` (needs `np.savez`, not `savez_compressed`) |
+| `selfcheck.py` | padding check against the real tensors, and the ground-truth round trip through COCOeval |
+
+The inputs are sent unchanged: the testcase's int8 values are `p − 128`
+(pad 114 is stored as −14), which is the input quantisation of the deployed
+model (scale 1.0, zero point −128). `check_against_hello` refuses a board
+whose model has a different input size or quantisation. `off_x/off_y` (a crop
+offset) must be 0 for now; nonzero is refused.
+
+```
+set TIKU_EVAL_ROOT=C:/Users/jerem/Downloads/work
+tikuharness check-data --testcase 192_fit_int8      # no board needed
+tikuharness sample --testcase 192_fit_int8 --per-bin 40 --seed 1 --out build/sample_192_n40_s1.csv
+```
+
+`check-data` on `192_fit_int8` (2026-12-09): all 5,000 rows have the pad value
+outside the image rectangle and none have an all-pad image area; the
+ground-truth boxes mapped to model space, through float32 and back, score
+AP 1.000 over 36,335 boxes. The sample file lists `row_index, image_id, bin,
+weight`; weight is bin size over rows taken, to re-weight overall numbers (a
+stratified sample isn't representative on its own; per-bin numbers don't need
+it). The default of 40 per bin is 200 images, about 4.3 min on the board.
+
+`refdecode.py` is a host copy of the firmware decoder (flat grid, per-class
+NMS) with the candidate cap as a parameter. It is the reference for checking
+the board against the onnxruntime model on the same tensors.
+
+### Settings for a run (settled 2026-12-10, protocol 3)
+
+- **One pass gives both accuracy and latency.** The firmware post-processes
+  twice. A timed deployed stage decodes and runs NMS at the deployed floor
+  (0.5), keeping at most 16 boxes, as the live edge app does; `REGION_NMS`
+  times only that. An untimed eval stage then decodes at the eval floor
+  (0.001), and its detections are the ones returned. Before protocol 3 the
+  single timed call ran at the eval floor, which inflated the NMS region 5 to
+  10 times, so accuracy and latency needed two passes.
+- **CONFIG:** `Config.make(0.001, 0.5, 0.65, 100, profile=True)`: eval floor
+  0.001, deployed floor 0.5, NMS IoU 0.65 (also the firmware default and the
+  value in the model's `decode_config.yaml`), `max_det` 100. `run` sends it.
+- **Build:** `tikuharness build … --max-det 100 --out build/maxdet100`. It
+  adds `-DHS_MAX_DET=100 -DEDGE_PP_MAX_OUT=101` and always
+  `-DEDGE_PP_MAX_CAND=<rows>` (one candidate slot per output row of the model: 756 at 192, 1344 at 256, 2100 at 320). The deployed
+  cap `HS_DEPLOY_MAX_OUT` stays 16 whatever `max_det` is.
+- **Model header.** `build` first rewrites `arch/stm32n6/tiku_n6_model_manifest.h` (generated, git-ignored) from the model blob, with `tools/npu/stm32n6_relpack.py`'s own validator and writer. The firmware checks the NOR model against that header, so a stale one makes model setup fail (-10). An unchanged header is not touched; the build manifest records `model_header_rewritten`. A blob the packer rejects (wrong runtime, too much external RAM) stops the build.
+- **Why the candidate buffer holds every row.** The deployed list must be the
+  start of the eval list, so the host can derive it instead of receiving it.
+  With the default buffer of 128, a full buffer replaces its weakest entry,
+  which reorders equal scores, and the firmware's `DEPLOY_DIFFERS` check
+  fired on 29 of 200 images (a Python port of the firmware logic on the
+  onnxruntime outputs gave 28; with a buffer of 256 it gives 12, with 756 it
+  gives 0). With 756 it was 0 of 200 on the board. It also removes the small
+  AP cost of the cap (0.0002 AP on onnxruntime outputs). The eval stage is
+  untimed, so the larger sort costs no measured latency.
+- **Board against onnxruntime (192, 200-image stratified sample):** AP 0.1743
+  on the board with the 128 buffer, 0.1796 for ONNX plus the host decoder: a
+  gap of 0.5 AP points, inside the ±1 point tolerance. Per bin the gap goes
+  both ways, so it looks like NPU-versus-QDQ arithmetic, not a decoder bug.
+  Matched detections have board scores about +0.05 higher.
+
+### Running a sample
+
+```
+set TIKU_EVAL_ROOT=C:/Users/jerem/Downloads/work
+tikuharness sample --testcase 192_fit_int8 --per-bin 40 --seed 1 --out build/sample_192_n40_s1.csv
+
+tikuharness run --testcase 192_fit_int8 --sample build/sample_192_n40_s1.csv ^
+    --manifest build/maxdet100/harness_manifest.json --out build/run_final_192
+
+tikuharness score --testcase 192_fit_int8 --results build/run_final_192/results.pb --sample build/sample_192_n40_s1.csv
+```
+
+`run` sends each image, appends one `ImageRecord` to `results.pb` (flushed per
+image) and scores at the end. It is resumable: after an interrupt or a crash,
+rerun the same command and finished images are skipped; images that failed are
+tried again, and the log refuses to resume with a different model, CONFIG or
+protocol version. If the board isn't running the firmware, `run` reloads it
+(about 45 s) before starting. Outputs in the `--out` folder: `results.pb`,
+`report.md` (accuracy overall and per count bin, latency per region and bin,
+flags), `timing.csv`, `failed_samples.csv`, `detections.json` (COCO results in
+original-image coordinates). `score` re-scores a log without the board.
+`score.deployed_detections(result, floor)` gives the deployed list of an
+image (the returned detections above the deployed floor, at most 16).
+
+First one-pass run (192 model, 200-image stratified sample, 2026-12-10):
+0 failures, 0 retries, 0 flagged samples, 0 of 200 images with
+`DEPLOY_DIFFERS`. A run interrupted after 14 images resumed and skipped them
+(on the earlier two-pass firmware).
+
+| bin (images in the full set) | AP | AP50 | NMS µs (deployed stage) | NMS µs before protocol 3, floor 0.001 |
+|---|---|---|---|---|
+| 0 (48) | – | – | 235 | 1113 |
+| 1 (593) | 0.520 | 0.708 | 276 | 1411 |
+| 2–5 (2176) | 0.315 | 0.512 | 333 | 2095 |
+| 6–15 (1541) | 0.156 | 0.271 | 431 | 4164 |
+| 16+ (642) | 0.096 | 0.189 | 620 | 5777 |
+
+The NPU region is 58.89 ms in every bin. AP per bin is valid on its own; the
+sample's overall AP (0.174) is not the dataset's, because the sample
+over-weights the rare bins (the full 5,000-image run gives the true figure).
+The NMS column equals what the earlier separate latency pass at floor 0.5
+measured, to the microsecond.
 
 ## Board scripts
 
