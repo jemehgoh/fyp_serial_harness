@@ -17,6 +17,7 @@ dependencies = [
 
 [project.optional-dependencies]
 images = ["Pillow"]
+eval = ["pycocotools", "Pillow"]   # tikuharness.evalrun scoring and checks
 dev = ["grpcio-tools==1.62.3"]   # only to regenerate harness_pb2.py
 
 [project.scripts]

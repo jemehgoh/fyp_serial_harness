@@ -69,7 +69,8 @@ class RecordLog:
     def __init__(self, path: os.PathLike | str):
         self.path = Path(path)
         self.header: pb.RunHeader | None = None
-        self.done: set[tuple[int, int]] = set()     # (row, image_id)
+        self.done: set[tuple[int, int]] = set()     # (row, image_id) with a result
+        self.failed: set[tuple[int, int]] = set()   # recorded as failed, not since done
         self._f: BinaryIO | None = None
 
     def open(self, header: pb.RunHeader) -> "RecordLog":
@@ -84,8 +85,7 @@ class RecordLog:
                     if self.header is None:
                         self.header = pb.RunHeader.FromString(data)
                     else:
-                        rec = pb.ImageRecord.FromString(data)
-                        self.done.add((rec.row, rec.image_id))
+                        self._note(pb.ImageRecord.FromString(data))
                     good_end = end
             if self.header is None:
                 raise RecordLogError("%s has no complete RunHeader" % self.path)
@@ -100,12 +100,22 @@ class RecordLog:
             self._write(header.SerializeToString())
         return self
 
+    def _note(self, rec: pb.ImageRecord) -> None:
+        key = (rec.row, rec.image_id)
+        if rec.HasField("result"):
+            self.done.add(key)
+            self.failed.discard(key)
+        else:
+            self.failed.add(key)
+
     def is_done(self, row: int, image_id: int) -> bool:
+        """True once the image has a result; a failed image is not done, so a
+        resumed run tries it again."""
         return (row, image_id) in self.done
 
     def append(self, rec: pb.ImageRecord) -> None:
         self._write(rec.SerializeToString())
-        self.done.add((rec.row, rec.image_id))
+        self._note(rec)
 
     def _write(self, data: bytes) -> None:
         assert self._f is not None
@@ -123,6 +133,11 @@ class RecordLog:
 
     def __exit__(self, *exc):
         self.close()
+
+
+def latest(recs) -> dict[tuple[int, int], pb.ImageRecord]:
+    """The last record of each (row, image_id): a retry replaces a failure."""
+    return {(r.row, r.image_id): r for r in recs}
 
 
 def read_records(path) -> tuple[pb.RunHeader, list[pb.ImageRecord]]:
@@ -146,6 +161,8 @@ def _check_resume(old: pb.RunHeader, new: pb.RunHeader) -> None:
     diff = [k for k in keys if getattr(a, k) != getattr(b, k)]
     if old.config != new.config:
         diff.append("config")
+    if (old.protocol_version or 2) != (new.protocol_version or 2):
+        diff.append("protocol version")
     if diff:
         raise RecordLogError("cannot resume %s: %s differ from the recorded "
                              "run" % (old.run_id or "run", ", ".join(diff)))

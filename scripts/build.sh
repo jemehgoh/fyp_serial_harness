@@ -25,5 +25,7 @@ args=(MCU=stm32n6 BOARD=stm32n6570_dk "STM32N6_CUBE=$STM32N6_CUBE"
 make "${args[@]}" main.signed.bin
 
 mkdir -p "$out_dir"
-cp main.signed.bin main.elf "$out_dir/"
+# -f: the signing tool writes main.signed.bin read-only and cp keeps the mode,
+# so a second build into the same folder must replace, not overwrite.
+cp -f main.signed.bin main.elf "$out_dir/"
 echo "build.sh: $out_dir/main.signed.bin"

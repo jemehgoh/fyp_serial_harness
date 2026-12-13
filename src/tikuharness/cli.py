@@ -1,4 +1,4 @@
-"""Command line: tikuharness {build,load,load-model,reset,hello,image}.
+"""Command line: tikuharness {build,load,load-model,reset,hello,image,check-data,sample,run,score,summary-csv}.
 
 The full evaluation run (testcases, COCO, reports) belongs to the caller
 (Script 2); these commands cover bring-up and checking a board by hand.
@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import sys
 import time
 from pathlib import Path
@@ -17,6 +18,8 @@ from . import tensor as tensor_mod
 from . import timing as timing_mod
 from . import wire
 from .config import HostConfig
+from .evalrun.dataset import DatasetError
+from .records import RecordLogError
 from .transport import Transport
 
 
@@ -141,6 +144,127 @@ def cmd_image(cfg, args) -> int:
     return 0
 
 
+def _testcase(args):
+    from .evalrun.dataset import Testcase
+    root = args.root or os.environ.get("TIKU_EVAL_ROOT")
+    if not root:
+        raise SystemExit("give --root (the folder with annot/ and testcases/) "
+                         "or set TIKU_EVAL_ROOT")
+    return Testcase(root, args.testcase)
+
+
+def cmd_check_data(cfg, args) -> int:
+    from .evalrun import selfcheck
+    tc = _testcase(args)
+    print("%s: %d rows, input %dx%d, mode %s" % (
+        tc.name, len(tc.rows), tc.size, tc.size, tc.meta.get("mode")))
+    for label, rows in tc.by_bin().items():
+        print("  bin %-5s %5d images" % (label, len(rows)))
+    problems = selfcheck.padding_check(tc)
+    print("padding check: %d problems" % len(problems))
+    for p in problems[:10]:
+        print("  " + p)
+    ap = selfcheck.gt_roundtrip_ap(tc)
+    print("ground-truth round trip: AP %.4f over %d images, %d boxes" %
+          (ap["AP"], ap["n_images"], ap["n_dets"]))
+    ok = not problems and ap["AP"] > 0.999
+    print("PASS" if ok else "FAIL")
+    return 0 if ok else 1
+
+
+def cmd_sample(cfg, args) -> int:
+    from .evalrun.dataset import write_sample
+    tc = _testcase(args)
+    sample = tc.stratified_sample(args.per_bin, args.seed)
+    write_sample(args.out, sample)
+    counts = {}
+    for s in sample:
+        counts[s.row.bin] = counts.get(s.row.bin, 0) + 1
+    print("%d images -> %s (seed %d); per bin: %s; about %.1f min at 1.3 s each" %
+          (len(sample), args.out, args.seed, counts, len(sample) * 1.3 / 60))
+    return 0
+
+
+def cmd_run(cfg, args) -> int:
+    from .evalrun.dataset import read_sample
+    from .evalrun.runner import run_header, run_sample
+    from .records import RecordLog
+    tc = _testcase(args)
+    sample = read_sample(args.sample, tc)
+    m = board_mod.read_manifest(args.manifest)
+    b = board_mod.Board(cfg)
+    b.use_manifest(m)
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    sess = _session(cfg, args, b)
+    try:
+        hello = sess.connect(session_mod.Expect.from_manifest(m))
+        tc.check_against_hello(hello)
+        if args.max_det > hello.max_det:
+            raise session_mod.HarnessError(
+                "--max-det %d is above the build's %d: rebuild with --max-det"
+                % (args.max_det, hello.max_det))
+        c = wire.Config.make(args.floor, args.deploy_floor, args.iou,
+                             args.max_det, profile=not args.no_profile,
+                             rx_timeout_ms=args.rx_timeout)
+        sess.configure(c)
+        run_id = args.run_id or "%s-floor%g" % (tc.name, args.floor)
+        log = RecordLog(out / "results.pb").open(run_header(hello, c, run_id))
+        todo = sum(1 for s in sample if not log.is_done(s.row.row, s.row.image_id))
+        print("%d images in the sample, %d to run (about %.1f min)" %
+              (len(sample), todo, todo * 1.3 / 60))
+
+        def progress(i, n, sm):
+            left = (n - i) * sm.seconds / max(sm.done + sm.failed, 1)
+            print("  %d/%d  %d failed  %.0f s left" % (i, n, sm.failed, left),
+                  flush=True)
+
+        try:
+            sm = run_sample(sess, tc, sample, log, progress)
+        finally:
+            log.close()
+    finally:
+        sess.t.close()
+    print("ran %d, skipped %d (already done), failed %d, retries %d, %.0f s" %
+          (sm.done, sm.skipped, sm.failed, sm.retries, sm.seconds))
+    if not args.no_score:
+        _score(tc, out / "results.pb", args.sample, out)
+    return 0 if sm.failed == 0 else 1
+
+
+def _score(tc, results, sample, out):
+    from .evalrun.score import score_run
+    r = score_run(results, tc, out, sample)
+    print("scored %d of %d images; wrote %s" % (
+        len(r["run"].done), len(r["run"].sample), Path(out) / "report.md"))
+    for row in r["accuracy"]:
+        print("  %-5s %4d images  AP %s  AP50 %s" % (
+            row["scope"], row["images"],
+            "-" if row["AP"] is None else "%.4f" % row["AP"],
+            "-" if row["AP50"] is None else "%.4f" % row["AP50"]))
+
+
+def cmd_score(cfg, args) -> int:
+    tc = _testcase(args)
+    out = args.out or args.results.parent
+    _score(tc, args.results, args.sample, out)
+    return 0
+
+
+def cmd_summary_csv(cfg, args) -> int:
+    from .evalrun import score
+    tc = _testcase(args)
+    gt = score._coco(tc)
+    results = []
+    for path in args.results:
+        label = path.parent.name if args.label_from_folder else path.stem
+        results.append((label, score.score_tables(path, tc, args.sample, gt)))
+    score.write_summary_csv(args.out, results)
+    print("wrote %s: %d runs x %d scopes" % (
+        args.out, len(results), len(results[0][1]["accuracy"]) if results else 0))
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="tikuharness", description=__doc__.splitlines()[0])
     ap.add_argument("--config", help="harness.toml (default: host/harness.toml)")
@@ -189,13 +313,70 @@ def main(argv=None) -> int:
     p.add_argument("--max-det", type=int)
     p.set_defaults(fn=cmd_image)
 
+    p = sub.add_parser("check-data", help="check a testcase folder against "
+                       "its transforms and the ground truth (no board needed)")
+    p.add_argument("--root", type=Path, help="folder with annot/ and testcases/ "
+                   "(default: $TIKU_EVAL_ROOT)")
+    p.add_argument("--testcase", required=True)
+    p.set_defaults(fn=cmd_check_data)
+
+    p = sub.add_parser("sample", help="write a stratified sample (rows per count bin)")
+    p.add_argument("--root", type=Path)
+    p.add_argument("--testcase", required=True)
+    p.add_argument("--per-bin", type=int, default=40)
+    p.add_argument("--seed", type=int, default=1)
+    p.add_argument("--out", type=Path, required=True)
+    p.set_defaults(fn=cmd_sample)
+
+    p = sub.add_parser("run", help="run a sample on the board, then score it "
+                       "(resumable: rerun the same command after an interrupt)")
+    p.add_argument("--root", type=Path)
+    p.add_argument("--testcase", required=True)
+    p.add_argument("--sample", type=Path, required=True)
+    p.add_argument("--manifest", type=Path, required=True,
+                   help="build manifest of the firmware on the board (also "
+                        "used to reload it)")
+    p.add_argument("--out", type=Path, required=True,
+                   help="folder for results.pb and the report files")
+    p.add_argument("--floor", type=float, default=0.001,
+                   help="score floor of the returned detections (0.001 for AP; "
+                        "the deployed floor for a latency pass)")
+    p.add_argument("--deploy-floor", type=float, default=0.5)
+    p.add_argument("--iou", type=float, default=0.65)
+    p.add_argument("--max-det", type=int, default=100)
+    p.add_argument("--rx-timeout", type=int, default=0, help="ms; 0 = 100 ms")
+    p.add_argument("--no-profile", action="store_true")
+    p.add_argument("--no-score", action="store_true")
+    p.add_argument("--run-id")
+    p.set_defaults(fn=cmd_run)
+
+    p = sub.add_parser("score", help="score a results.pb (no board needed)")
+    p.add_argument("--root", type=Path)
+    p.add_argument("--testcase", required=True)
+    p.add_argument("--results", type=Path, required=True)
+    p.add_argument("--sample", type=Path)
+    p.add_argument("--out", type=Path, help="default: the folder of results.pb")
+    p.set_defaults(fn=cmd_score)
+
+    p = sub.add_parser("summary-csv", help="score several results.pb into ONE "
+                       "csv (one row per run and scope: accuracy and latency)")
+    p.add_argument("--root", type=Path)
+    p.add_argument("--testcase", required=True)
+    p.add_argument("--sample", type=Path)
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--label-from-folder", action="store_true",
+                   help="name each run after the folder of its results.pb")
+    p.add_argument("results", type=Path, nargs="+")
+    p.set_defaults(fn=cmd_summary_csv)
+
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(levelname)s %(name)s: %(message)s")
     cfg = HostConfig.load(args.config)
     try:
         return args.fn(cfg, args)
-    except (session_mod.HarnessError, board_mod.BoardError, OSError) as e:
+    except (session_mod.HarnessError, board_mod.BoardError, RecordLogError,
+            DatasetError, OSError) as e:
         # OSError includes serial.SerialException (port missing or busy).
         print("error: %s" % e, file=sys.stderr)
         return 1

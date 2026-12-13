@@ -16,14 +16,14 @@ class WireTest(unittest.TestCase):
 
     def test_hello_req_example(self):
         # harness_protocol.md, Appendix B
-        want = bytes.fromhex("544B0201000000000000000000000000" "1D0F24D8")
+        want = bytes.fromhex("544B0301000000000000000000000000" "6BEE2B45")
         self.assertEqual(wire.pack_packet(wire.Msg.HELLO_REQ, 0), want)
 
     def test_header_round_trip_and_crc(self):
         pkt = wire.pack_packet(wire.Msg.CONFIG, 7, b"x" * 20)
         hdr = wire.parse_header(pkt[:20])
         self.assertEqual((hdr.version, hdr.type, hdr.seq, hdr.payload_len),
-                         (2, wire.Msg.CONFIG, 7, 20))
+                         (wire.PROTO_VERSION, wire.Msg.CONFIG, 7, 20))
         self.assertTrue(wire.payload_crc_ok(hdr, pkt[20:]))
         bad = bytearray(pkt[:20])
         bad[8] ^= 1
@@ -71,6 +71,13 @@ class WireTest(unittest.TestCase):
                        (wire.Msg.LOG, 245), (wire.Msg.RESULT, 55)):
             with self.assertRaises(wire.WireError):
                 wire.check_reply_len(typ, n)
+
+    def test_status_bits(self):
+        t = wire.Timing(1, 1, (0,) * 5, 0, 0, 0, 0)
+        for status, trunc, differs in ((0, False, False), (1, True, False),
+                                       (2, False, True), (3, True, True)):
+            r = wire.Result(wire.ResultHdr(1, status, 0, 0, 0, 0.0), t)
+            self.assertEqual((r.truncated, r.deploy_differs), (trunc, differs))
 
     def test_decode_log(self):
         self.assertEqual(wire.decode_log(b"\x01\x00\x00\x00hi"), (1, "hi"))

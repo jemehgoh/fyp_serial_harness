@@ -56,4 +56,5 @@ def result_to_pb(r: wire.Result) -> pb.Result:
         dets=[pb.Detection(x1=d.x1, y1=d.y1, x2=d.x2, y2=d.y2,
                            score=d.score, cls=d.cls) for d in r.dets],
         features=list(r.features), disc_valid=r.disc_valid,
-        disc_score=r.hdr.disc_score, timing=timing_to_pb(r.timing))
+        disc_score=r.hdr.disc_score, timing=timing_to_pb(r.timing),
+        deploy_differs=r.deploy_differs)

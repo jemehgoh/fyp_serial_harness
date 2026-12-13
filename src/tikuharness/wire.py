@@ -1,4 +1,4 @@
-"""Wire format of the serial harness, protocol version 2.
+"""Wire format of the serial harness, protocol version 3.
 
 Mirrors apps/stm32n6/harness_proto.h in tikuOS, which defines the protocol
 (harness_protocol.md, Appendix A).  tests/test_layout.py compiles that header
@@ -18,7 +18,7 @@ from typing import ClassVar
 
 MAGIC = 0x4B54                  # bytes 0x54 0x4B, "TK"
 MAGIC_BYTES = b"\x54\x4B"
-PROTO_VERSION = 2
+PROTO_VERSION = 3
 SEQ_UNSOLICITED = 0xFFFF
 SEQ_MAX = 0xFFFE                # the host wraps from SEQ_MAX to 0
 MAX_CTRL_PAYLOAD = 64
@@ -66,6 +66,7 @@ CFG_FLAG_PROFILE = 1 << 0
 CFG_FLAG_FEATURES = 1 << 1
 CFG_FLAG_DISC = 1 << 2
 RES_STATUS_TRUNC = 1 << 0
+RES_STATUS_DEPLOY_DIFFERS = 1 << 1    # deployed detections aren't the eval list's start
 RES_FLAG_DISC_VALID = 1 << 0
 BUILD_FLAG_PROFILING = 1 << 0
 BUILD_FLAG_DISC = 1 << 1
@@ -352,6 +353,12 @@ class Result:
     @property
     def disc_valid(self) -> bool:
         return bool(self.hdr.flags & RES_FLAG_DISC_VALID)
+
+    @property
+    def deploy_differs(self) -> bool:
+        """The timed (deployed) stage's detections are not the eval
+        detections above the deployed floor (protocol section 5.7)."""
+        return bool(self.hdr.status & RES_STATUS_DEPLOY_DIFFERS)
 
 
 def pack_packet(msg_type: int, seq: int, payload: bytes = b"",

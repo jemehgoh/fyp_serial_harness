@@ -62,6 +62,7 @@ message Result {
   bool   disc_valid       = 5;
   float  disc_score       = 6;
   Timing timing           = 7;
+  bool   deploy_differs   = 8;   // RESULT status bit 1 (protocol v3)
 }
 
 message ImageRecord {          // one per image in the results log
@@ -81,4 +82,5 @@ message RunHeader {            // first record in the results log
   Config config      = 2;
   string run_id      = 3;
   string started_utc = 4;
+  uint32 protocol_version = 5;  // 0 in logs written before v3 (meaning v2)
 }
