@@ -65,8 +65,16 @@ def cmd_ad2_check(cfg, args) -> int:
     from .bench.check import run_check
     rates = [float(x) for x in args.rates.split(",")] if args.rates \
         else [float(cfg.ad2_rate_hz)]
+    manifest = board = None
+    if args.manifest:
+        manifest = board_mod.read_manifest(args.manifest)
+        board_mod.require_bench_manifest(manifest)
+        board = board_mod.Board(cfg)
+    log_path = args.log or (Path(cfg.build_dir) /
+                            time.strftime("ad2check_%Y%m%d_%H%M%S") / "console.log")
     return run_check(cfg, rates, args.rounds, args.timeout,
-                     args.port or cfg.port)
+                     args.port or cfg.port, log_path=log_path,
+                     manifest=manifest, board=board)
 
 
 def cmd_load(cfg, args) -> int:
@@ -317,8 +325,14 @@ def main(argv=None) -> int:
     p.add_argument("--extra-cflags")
     p.set_defaults(fn=cmd_build_bench)
 
-    p = sub.add_parser("ad2-check", help="with the bench image loaded: pulse TRIG, "
-                       "record P1/P2 on the AD2 and compare with the serial log")
+    p = sub.add_parser("ad2-check", help="pulse TRIG, record P1/P2 on the AD2 and "
+                       "compare with the serial log (bench image loaded, or "
+                       "--manifest to load it)")
+    p.add_argument("--manifest", type=Path,
+                   help="bench manifest: load its image with the log already "
+                   "open and check the ready line against it")
+    p.add_argument("--log", type=Path, help="console log file (default "
+                   "build/ad2check_<time>/console.log)")
     p.add_argument("--rounds", type=int, default=3)
     p.add_argument("--rates", help="comma list of sample rates in Hz, e.g. "
                    "100000,500000 (default: [bench] ad2_rate_hz)")

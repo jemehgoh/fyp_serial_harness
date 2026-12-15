@@ -257,6 +257,22 @@ a photo, so `test_images` can check that detections come back.
 Last run (2026-12-09): 11 + 9 + 7 + 9 tests pass (one skipped without
 `TIKU_HW_NPU_KILL`; it also passed on its own).
 
+## Pipeline bench (`tikuharness.bench`, edge_bench_plan.md)
+
+`build-bench` builds the edge_bench firmware. `ad2-check` pulses TRIG,
+records P1/P2 on the Analog Discovery 2 and compares them with the
+firmware's serial log. It needs `pydwf` (the `ad2` extra) and WaveForms
+closed. The AD2 lines are set in `[bench]` (`ad2_trig/p1/p2`, default
+DIO0/1/2). The log is read at `[bench] baud` (115200) on the board's port.
+
+- `--manifest build/bench_<size>_<crc>/manifest.json` loads the image with
+  the log already open, so the boot lines are kept, and checks the
+  `bench: ready` line against the manifest. Without it, the image must already
+  be running.
+- Every line of the log goes to `console.log` with host timestamps (`--log`,
+  default `build/ad2check_<time>/console.log`). The host times are for reading
+  the log only; every latency comes from the AD2 recording.
+
 ## Not done yet
 
 - The results log has been tested on files only, not in a real run.
