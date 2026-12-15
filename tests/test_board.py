@@ -107,5 +107,109 @@ class ModelHeaderTest(unittest.TestCase):
                 board.write_model_header(d, DATA / "network_rel.bin")
 
 
+class _FakeBoard(board.Board):
+    """Board whose make step is recorded instead of run."""
+
+    def __init__(self, root, build_dir):
+        from tikuharness.config import HostConfig
+        cfg = HostConfig()
+        cfg.tiku_root, cfg.build_dir = Path(root), Path(build_dir)
+        super().__init__(cfg)
+        self.calls = []
+
+    def _run(self, script, *args):
+        self.calls.append((script, args))
+
+
+class BenchFlagsTest(unittest.TestCase):
+    def test_flags(self):
+        self.assertEqual(board.bench_flags(10, 500, True),
+                         ["-DEDGE_BENCH_RUNS=10U", "-DEDGE_BENCH_PERIOD_MS=500U",
+                          "-DEDGE_BENCH_KEEP_STREAMING=1"])
+        self.assertEqual(board.bench_flags(100, 1000, False)[2],
+                         "-DEDGE_BENCH_KEEP_STREAMING=0")
+
+    def test_refuses(self):
+        for runs, period in ((0, 1000), (board.MAX_BENCH_RUNS + 1, 1000),
+                             (10, 0), (10, board.MAX_BENCH_PERIOD_MS + 1)):
+            with self.subTest(runs=runs, period=period), \
+                    self.assertRaises(board.BoardError):
+                board.bench_flags(runs, period, False)
+
+    def test_manifest_check(self):
+        board.require_bench_manifest({"app": "edge-bench"})
+        with self.assertRaises(board.BoardError):
+            board.require_bench_manifest({"build_flags": 3})
+
+
+class BuildTest(unittest.TestCase):
+    def setUp(self):
+        import unittest.mock as mock
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        d = Path(self.tmp.name)
+        self.blob = d / "network_rel.bin"
+        self.blob.write_bytes(b"model")
+        self.info = d / "network_c_info.json"
+        self.board = _FakeBoard(d / "root", d / "build")
+        p = mock.patch.object(board, "write_model_header", return_value=True)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def write_info(self, size):
+        self.info.write_text(json.dumps(c_info(size)))
+
+    def test_bench_build(self):
+        self.write_info(192)
+        out = Path(self.tmp.name) / "out"
+        out.mkdir()
+        m = self.board.build_bench(self.info, self.blob, runs=10, period_ms=500,
+                                   keep_stream=True, out_dir=out,
+                                   extra_cflags="-DEDGE_BENCH_FORCE_TIMEOUT_ROUND=1U")
+        script, args = self.board.calls[0]
+        self.assertEqual(script, "build.sh")
+        self.assertEqual(args[2], "edge-bench")
+        self.assertEqual(args[3], "-DEDGE_BENCH_RUNS=10U "
+                         "-DEDGE_BENCH_PERIOD_MS=500U "
+                         "-DEDGE_BENCH_KEEP_STREAMING=1 "
+                         "-DEDGE_BENCH_FORCE_TIMEOUT_ROUND=1U")
+        self.assertNotIn("HS_", args[3])
+        self.assertNotIn("EDGE_PP_", args[3])
+        saved = board.read_manifest(out / board.BENCH_MANIFEST_NAME)
+        self.assertEqual(saved, m)
+        board.require_bench_manifest(saved)
+        self.assertEqual(saved["in_width"], 192)
+        self.assertEqual(saved["bench"], {"runs": 10, "period_ms": 500,
+                                          "keep_stream": True})
+        self.assertEqual(saved["image"], str((out / "main.signed.bin").resolve()))
+        self.assertEqual(self.board.image, Path(saved["image"]))
+
+    def test_default_out_dir(self):
+        import zlib
+        self.write_info(192)
+        out = (Path(self.tmp.name) / "build"
+               / ("bench_192_%08x" % zlib.crc32(b"model")))
+        out.mkdir(parents=True)
+        m = self.board.build_bench(self.info, self.blob)
+        self.assertEqual(Path(m["image"]).parent, out.resolve())
+
+    def test_other_sizes_refused(self):
+        self.write_info(320)
+        with self.assertRaises(board.BoardError):
+            self.board.build_bench(self.info, self.blob)
+        self.assertEqual(self.board.calls, [])
+
+    def test_harness_build_is_unchanged(self):
+        import zlib
+        self.write_info(192)
+        out = Path(self.tmp.name) / "hout"
+        out.mkdir()
+        self.board.build(self.info, self.blob, out_dir=out)
+        _, args = self.board.calls[0]
+        self.assertEqual(args[2], "harness")
+        self.assertEqual(args[3], "-DHS_MODEL_CRC=0x%08XUL -DEDGE_PP_MAX_CAND=756"
+                         % zlib.crc32(b"model"))
+
+
 if __name__ == "__main__":
     unittest.main()

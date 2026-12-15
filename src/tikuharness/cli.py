@@ -1,4 +1,4 @@
-"""Command line: tikuharness {build,load,load-model,reset,hello,image,check-data,sample,run,score,summary-csv}.
+"""Command line: tikuharness {build,build-bench,load,load-model,reset,hello,image,check-data,sample,run,score,summary-csv}.
 
 The full evaluation run (testcases, COCO, reports) belongs to the caller
 (Script 2); these commands cover bring-up and checking a board by hand.
@@ -48,6 +48,16 @@ def cmd_build(cfg, args) -> int:
                 max_det=args.max_det, extra_cflags=args.extra_cflags or "")
     print("built %s\nmanifest %s" % (m["image"],
           Path(m["image"]).with_name(board_mod.MANIFEST_NAME)))
+    return 0
+
+
+def cmd_build_bench(cfg, args) -> int:
+    b = board_mod.Board(cfg)
+    m = b.build_bench(args.c_info, args.model_blob, runs=args.runs,
+                      period_ms=args.period_ms, keep_stream=args.keep_stream,
+                      out_dir=args.out, extra_cflags=args.extra_cflags or "")
+    print("built %s\nmanifest %s" % (m["image"],
+          Path(m["image"]).with_name(board_mod.BENCH_MANIFEST_NAME)))
     return 0
 
 
@@ -281,6 +291,23 @@ def main(argv=None) -> int:
     p.add_argument("--max-det", type=int)
     p.add_argument("--extra-cflags")
     p.set_defaults(fn=cmd_build)
+
+    p = sub.add_parser("build-bench", help="build the pipeline bench firmware "
+                       "(edge_bench_plan.md) for a model")
+    p.add_argument("--c-info", type=Path, required=True,
+                   help="network_c_info.json from stedgeai's st_ai_output")
+    p.add_argument("--model-blob", type=Path, required=True,
+                   help="the relocatable model (network_rel.bin)")
+    p.add_argument("--runs", type=int, default=board_mod.DEFAULT_BENCH_RUNS,
+                   help="cycles per round (default %(default)s)")
+    p.add_argument("--period-ms", type=int,
+                   default=board_mod.DEFAULT_BENCH_PERIOD_MS,
+                   help="period between cycle starts (default %(default)s)")
+    p.add_argument("--keep-stream", action="store_true",
+                   help="leave the sensor streaming between rounds")
+    p.add_argument("--out", type=Path)
+    p.add_argument("--extra-cflags")
+    p.set_defaults(fn=cmd_build_bench)
 
     p = sub.add_parser("load", help="load the harness firmware (not the model)")
     g = p.add_mutually_exclusive_group(required=True)

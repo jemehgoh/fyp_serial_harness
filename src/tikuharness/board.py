@@ -134,6 +134,38 @@ def read_manifest(path: Path | str) -> dict:
         return json.load(f)
 
 
+BENCH_APP = "edge-bench"
+BENCH_MANIFEST_NAME = "manifest.json"
+BENCH_SUPPORTED_NN = (192,)         # the camera pipe is fixed until step 8
+DEFAULT_BENCH_RUNS = 100
+DEFAULT_BENCH_PERIOD_MS = 1000
+MAX_BENCH_RUNS = 100_000
+MAX_BENCH_PERIOD_MS = 600_000
+WARN_BENCH_PERIOD_MS = 250          # about the slowest 192 cycle plus margin
+
+
+def bench_flags(runs: int, period_ms: int, keep_stream: bool) -> list:
+    """The -D settings of the bench firmware (EDGE_BENCH_* in the app)."""
+    if not 1 <= runs <= MAX_BENCH_RUNS:
+        raise BoardError("runs %r is outside 1..%d" % (runs, MAX_BENCH_RUNS))
+    if not 1 <= period_ms <= MAX_BENCH_PERIOD_MS:
+        raise BoardError("period_ms %r is outside 1..%d"
+                         % (period_ms, MAX_BENCH_PERIOD_MS))
+    if period_ms < WARN_BENCH_PERIOD_MS:
+        log.warning("period_ms %d is below %d: a cycle may outlast the "
+                    "period and be counted as skipped", period_ms,
+                    WARN_BENCH_PERIOD_MS)
+    return ["-DEDGE_BENCH_RUNS=%dU" % runs,
+            "-DEDGE_BENCH_PERIOD_MS=%dU" % period_ms,
+            "-DEDGE_BENCH_KEEP_STREAMING=%d" % (1 if keep_stream else 0)]
+
+
+def require_bench_manifest(m: dict) -> None:
+    if m.get("app") != BENCH_APP:
+        raise BoardError("manifest is not a %s build (app=%r)"
+                         % (BENCH_APP, m.get("app")))
+
+
 class Board:
     def __init__(self, cfg: HostConfig, log_path: Optional[Path] = None):
         self.cfg = cfg
@@ -184,8 +216,7 @@ class Board:
         if extra_cflags:
             flags.append(extra_cflags)
         cflags = " ".join(flags)
-        self._run("build.sh", self.cfg.tiku_root.as_posix(),
-                  out_dir.resolve().as_posix(), cflags)
+        self._make("harness", out_dir, cflags)
         manifest = {
             "schema": 1,
             "created_utc": _dt.datetime.now(_dt.timezone.utc).isoformat(),
@@ -202,6 +233,60 @@ class Board:
             "elf": str((out_dir / "main.elf").resolve()),
         }
         with open(out_dir / MANIFEST_NAME, "w") as f:
+            json.dump(manifest, f, indent=2)
+        self.image = Path(manifest["image"])
+        return manifest
+
+    def _make(self, app: str, out_dir: Path, cflags: str) -> None:
+        self._run("build.sh", self.cfg.tiku_root.as_posix(),
+                  Path(out_dir).resolve().as_posix(), app, cflags)
+
+    def build_bench(self, c_info: Path, model_blob: Path,
+                    runs: int = DEFAULT_BENCH_RUNS,
+                    period_ms: int = DEFAULT_BENCH_PERIOD_MS,
+                    keep_stream: bool = False,
+                    out_dir: Optional[Path] = None,
+                    extra_cflags: str = "") -> dict:
+        """Build the pipeline bench firmware (edge_bench_plan.md) and write
+        its manifest.
+
+        The model is read from the NOR slot at run time, as for the harness;
+        only the model header (checked by the firmware against the NOR copy)
+        and the bench settings are compiled in.  The harness's HS_* and
+        EDGE_PP_* flags are not passed: the bench uses the postprocessing
+        defaults, like edge_detect."""
+        c_info, model_blob = Path(c_info), Path(model_blob)
+        flags = bench_flags(runs, period_ms, keep_stream)
+        inp = model_input(c_info)
+        if inp["in_width"] not in BENCH_SUPPORTED_NN:
+            raise BoardError(
+                "the bench camera pipe is fixed at %s; this model is %d "
+                "(size-agnostic pipe: edge_bench_plan.md step 8)"
+                % ("/".join(map(str, BENCH_SUPPORTED_NN)), inp["in_width"]))
+        crc = file_crc32(model_blob)
+        header_changed = write_model_header(self.cfg.tiku_root, model_blob)
+        out_dir = Path(out_dir or self.cfg.build_dir
+                       / ("bench_%d_%08x" % (inp["in_width"], crc)))
+        if extra_cflags:
+            flags.append(extra_cflags)
+        cflags = " ".join(flags)
+        self._make(BENCH_APP, out_dir, cflags)
+        manifest = {
+            "schema": 1,
+            "app": BENCH_APP,
+            "created_utc": _dt.datetime.now(_dt.timezone.utc).isoformat(),
+            "model_crc": crc,
+            "model_blob": str(model_blob.resolve()),
+            "model_header_rewritten": header_changed,
+            "c_info": str(c_info.resolve()),
+            **inp,
+            "bench": {"runs": runs, "period_ms": period_ms,
+                      "keep_stream": bool(keep_stream)},
+            "extra_cflags": cflags,
+            "image": str((out_dir / "main.signed.bin").resolve()),
+            "elf": str((out_dir / "main.elf").resolve()),
+        }
+        with open(out_dir / BENCH_MANIFEST_NAME, "w") as f:
             json.dump(manifest, f, indent=2)
         self.image = Path(manifest["image"])
         return manifest
