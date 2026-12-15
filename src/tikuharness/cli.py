@@ -1,4 +1,4 @@
-"""Command line: tikuharness {build,build-bench,load,load-model,reset,hello,image,check-data,sample,run,score,summary-csv}.
+"""Command line: tikuharness {build,build-bench,ad2-check,load,load-model,reset,hello,image,check-data,sample,run,score,summary-csv}.
 
 The full evaluation run (testcases, COCO, reports) belongs to the caller
 (Script 2); these commands cover bring-up and checking a board by hand.
@@ -59,6 +59,14 @@ def cmd_build_bench(cfg, args) -> int:
     print("built %s\nmanifest %s" % (m["image"],
           Path(m["image"]).with_name(board_mod.BENCH_MANIFEST_NAME)))
     return 0
+
+
+def cmd_ad2_check(cfg, args) -> int:
+    from .bench.check import run_check
+    rates = [float(x) for x in args.rates.split(",")] if args.rates \
+        else [float(cfg.ad2_rate_hz)]
+    return run_check(cfg, rates, args.rounds, args.timeout,
+                     args.port or cfg.port)
 
 
 def cmd_load(cfg, args) -> int:
@@ -308,6 +316,15 @@ def main(argv=None) -> int:
     p.add_argument("--out", type=Path)
     p.add_argument("--extra-cflags")
     p.set_defaults(fn=cmd_build_bench)
+
+    p = sub.add_parser("ad2-check", help="with the bench image loaded: pulse TRIG, "
+                       "record P1/P2 on the AD2 and compare with the serial log")
+    p.add_argument("--rounds", type=int, default=3)
+    p.add_argument("--rates", help="comma list of sample rates in Hz, e.g. "
+                   "100000,500000 (default: [bench] ad2_rate_hz)")
+    p.add_argument("--timeout", type=float, default=60.0,
+                   help="seconds to wait for each round (default %(default)s)")
+    p.set_defaults(fn=cmd_ad2_check)
 
     p = sub.add_parser("load", help="load the harness firmware (not the model)")
     g = p.add_mutually_exclusive_group(required=True)

@@ -19,6 +19,13 @@ class HostConfig:
     scripts_dir: Path = HOST_ROOT / "scripts"
     build_dir: Path = HOST_ROOT / "build"
     timeouts: dict = field(default_factory=dict)
+    # Pipeline bench (edge_bench_plan.md): the bench firmware logs at its own
+    # baud, and the AD2 lines are wired TRIG=DIO0, P1=DIO1, P2=DIO2.
+    bench_baud: int = 115200
+    ad2_trig: int = 0
+    ad2_p1: int = 1
+    ad2_p2: int = 2
+    ad2_rate_hz: int = 100_000
 
     @classmethod
     def load(cls, path: Path | str | None = None) -> "HostConfig":
@@ -42,4 +49,10 @@ class HostConfig:
         cfg.msystem = paths.get("msystem", cfg.msystem)
         cfg.stm32_cube = paths.get("stm32_cube", cfg.stm32_cube)
         cfg.timeouts = d.get("timeouts", {})
+        bn = d.get("bench", {})
+        cfg.bench_baud = int(bn.get("baud", cfg.bench_baud))
+        cfg.ad2_trig = int(bn.get("ad2_trig", cfg.ad2_trig))
+        cfg.ad2_p1 = int(bn.get("ad2_p1", cfg.ad2_p1))
+        cfg.ad2_p2 = int(bn.get("ad2_p2", cfg.ad2_p2))
+        cfg.ad2_rate_hz = int(bn.get("ad2_rate_hz", cfg.ad2_rate_hz))
         return cfg

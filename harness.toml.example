@@ -20,3 +20,10 @@ ack = 0.5
 ready = 0.5
 result = 10.0
 boot = 30.0            # boot HELLO after a reload
+
+[bench]                # pipeline bench (edge_bench_plan.md)
+baud = 115200          # the bench firmware's log, not the harness's baud
+ad2_trig = 0           # AD2 DIO line wired to the DK's TRIG (PE7), an output
+ad2_p1 = 1             # DIO line on P1 (PE14)
+ad2_p2 = 2             # DIO line on P2 (PA3)
+ad2_rate_hz = 100000   # 500 kS/s and up corrupt samples; see the plan
