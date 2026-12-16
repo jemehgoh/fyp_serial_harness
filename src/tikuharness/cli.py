@@ -42,10 +42,21 @@ def _session(cfg: HostConfig, args, board=None) -> session_mod.Session:
                                timeouts=to)
 
 
+def _print_layout(m: dict) -> None:
+    mem = m["memory"]
+    print("NPU layout %s: working RAM %d B in %s, external RAM %d B%s" % (
+        " ".join(board_mod.make_var_args(m["make_vars"])), mem["exec_ram_xip"],
+        "PSRAM" if mem["exec_in_psram"] else "SRAM", mem["ext_ram_bytes"],
+        (" in the %d B PSRAM ext part" % mem["ext_part_bytes"])
+        if mem["ext_in_psram"] else ""))
+
+
 def cmd_build(cfg, args) -> int:
     b = board_mod.Board(cfg)
     m = b.build(args.c_info, args.model_blob, out_dir=args.out,
-                max_det=args.max_det, extra_cflags=args.extra_cflags or "")
+                max_det=args.max_det, extra_cflags=args.extra_cflags or "",
+                make_vars=board_mod.parse_make_vars(args.make_var))
+    _print_layout(m)
     print("built %s\nmanifest %s" % (m["image"],
           Path(m["image"]).with_name(board_mod.MANIFEST_NAME)))
     return 0
@@ -55,7 +66,9 @@ def cmd_build_bench(cfg, args) -> int:
     b = board_mod.Board(cfg)
     m = b.build_bench(args.c_info, args.model_blob, runs=args.runs,
                       period_ms=args.period_ms, keep_stream=args.keep_stream,
-                      out_dir=args.out, extra_cflags=args.extra_cflags or "")
+                      out_dir=args.out, extra_cflags=args.extra_cflags or "",
+                      make_vars=board_mod.parse_make_vars(args.make_var))
+    _print_layout(m)
     print("built %s\nmanifest %s" % (m["image"],
           Path(m["image"]).with_name(board_mod.BENCH_MANIFEST_NAME)))
     return 0
@@ -322,6 +335,15 @@ def cmd_summary_csv(cfg, args) -> int:
     return 0
 
 
+def _add_make_var(p) -> None:
+    p.add_argument("--make-var", action="append", metavar="NAME=VALUE",
+                   help="a make variable for the build, e.g. "
+                   "TIKU_HSPI_NPU_EXT_BYTES=1048576 (repeatable).  The NPU "
+                   "layout (TIKU_NPU_EXEC_PSRAM, TIKU_NPU_EXT_PSRAM) is chosen "
+                   "from the model; a value given here wins.  TIKU_* settings "
+                   "in the environment are not passed to make")
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="tikuharness", description=__doc__.splitlines()[0])
     ap.add_argument("--config", help="harness.toml (default: host/harness.toml)")
@@ -337,6 +359,7 @@ def main(argv=None) -> int:
     p.add_argument("--out", type=Path)
     p.add_argument("--max-det", type=int)
     p.add_argument("--extra-cflags")
+    _add_make_var(p)
     p.set_defaults(fn=cmd_build)
 
     p = sub.add_parser("build-bench", help="build the pipeline bench firmware "
@@ -354,6 +377,7 @@ def main(argv=None) -> int:
                    help="leave the sensor streaming between rounds")
     p.add_argument("--out", type=Path)
     p.add_argument("--extra-cflags")
+    _add_make_var(p)
     p.set_defaults(fn=cmd_build_bench)
 
     p = sub.add_parser("ad2-check", help="pulse TRIG, record P1/P2 on the AD2 and "
