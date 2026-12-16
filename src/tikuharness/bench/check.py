@@ -2,95 +2,23 @@
 
 With the bench image already loaded, pulse TRIG a few times while the AD2
 records, count the serial log's rounds, then compare what the AD2 saw (P1
-pulses, P2 edges, stage widths) with what the firmware logged. `analyze()` is a
-throwaway splitter for this check; the orchestrator's (step 7) replaces it.
+pulses, P2 edges, stage widths) with what the firmware logged. The splitting
+lives in analysis.py.
 """
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import List
 
-import numpy as np
+from .analysis import Round, split_rounds, trig_rises
 
 STAGES = ("capture", "prep", "npu", "post")
 READY_TIMEOUT_S = 30
 
 
-@dataclass
-class CycleReport:
-    b: List[int]                 # B0..B4 as sample indices (B4 = last P2 edge)
-    p1_fall: int
-    valid: bool
-    reason: str = ""
-
-    def stages_ms(self, rate_hz: float) -> List[float]:
-        return [(self.b[i + 1] - self.b[i]) * 1e3 / rate_hz for i in range(4)]
-
-    def e2e_ms(self, rate_hz: float) -> float:
-        return (self.p1_fall - self.b[0]) * 1e3 / rate_hz
-
-
-@dataclass
-class RoundReport:
-    trig_idx: int
-    delay_ms: Optional[float]    # TRIG rise to first P1 rise
-    cycles: List[CycleReport] = field(default_factory=list)
-    stray_p2: int = 0            # P2 edges outside every P1 pulse
-    unpaired_p1: int = 0
-    clean: bool = True
-
-    @property
-    def valid_cycles(self) -> int:
-        return sum(c.valid for c in self.cycles)
-
-
-def _edges(edges, ch, lo, hi):
-    m = (edges["ch"] == ch) & (edges["idx"] >= lo) & (edges["idx"] < hi)
-    return edges[m]
-
-
-def analyze(result, trig: int, p1: int, p2: int, tol: int = 2) -> List[RoundReport]:
-    """One RoundReport per TRIG rising edge; `tol` in samples (B4 coincidence)."""
-    e = result.edges
-    trigs = e[(e["ch"] == trig) & (e["level"] == 1)]["idx"]
-    reports = []
-    for r, t0 in enumerate(trigs):
-        t1 = trigs[r + 1] if r + 1 < len(trigs) else result.samples
-        rep = RoundReport(int(t0), None, clean=result.clean(int(t0), int(t1)))
-        a = _edges(e, p1, t0, t1)
-        b = _edges(e, p2, t0, t1)
-        # pair P1 rises with the next fall
-        i, used = 0, np.zeros(len(b), bool)
-        while i < len(a):
-            if a[i]["level"] == 1 and i + 1 < len(a) and a[i + 1]["level"] == 0:
-                rise, fall = int(a[i]["idx"]), int(a[i + 1]["idx"])
-                sel = (b["idx"] >= rise) & (b["idx"] <= fall + tol)
-                used |= sel
-                p = b[sel]
-                levels = [int(x) for x in p["level"]]
-                if len(p) != 4:
-                    c = CycleReport([rise] * 5, fall, False,
-                                    "%d P2 edges, want 4" % len(p))
-                elif levels != [1, 0, 1, 0]:
-                    c = CycleReport([rise] + [int(x) for x in p["idx"]], fall,
-                                    False, "P2 order %s" % levels)
-                elif abs(int(p[3]["idx"]) - fall) > tol:
-                    c = CycleReport([rise] + [int(x) for x in p["idx"]], fall,
-                                    False, "B4 skew %d samples"
-                                    % (int(p[3]["idx"]) - fall))
-                else:
-                    c = CycleReport([rise] + [int(x) for x in p["idx"]], fall, True)
-                rep.cycles.append(c)
-                i += 2
-            else:
-                rep.unpaired_p1 += 1
-                i += 1
-        rep.stray_p2 = int((~used).sum())
-        if rep.cycles:
-            rep.delay_ms = (rep.cycles[0].b[0] - int(t0)) * 1e3 / result.rate_hz
-        reports.append(rep)
-    return reports
+def analyze(result, trig: int, p1: int, p2: int, tol: int = 2) -> List[Round]:
+    """One Round per TRIG rising edge in the recording."""
+    return split_rounds(result, trig_rises(result, trig), p1, p2, tol)
 
 
 # -- serial log: bench/console.py (parse_bench_line kept importable here) --

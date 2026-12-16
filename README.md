@@ -273,6 +273,24 @@ DIO0/1/2). The log is read at `[bench] baud` (115200) on the board's port.
   default `build/ad2check_<time>/console.log`). The host times are for reading
   the log only; every latency comes from the AD2 recording.
 
+### `bench`: the pipeline run
+
+    tikuharness bench --manifest build/bench_192_<crc>/manifest.json
+                      [--rounds 5] [--rate HZ] [--out DIR] [--no-retry]
+                      [--no-load] [--load-model]
+    tikuharness bench-report RUN_DIR
+
+`bench` opens the log, loads the image, starts the AD2 recording and pulses
+TRIG once per round, repeating a round lost to AD2 sample loss once
+(`--no-retry` turns that off) and reloading the board after a timeout, fatal
+error or reboot. It writes the run directory (default
+`build/benchrun_<size>_<time>`): `run.json`, `edges.csv`, `console.log`, then
+`cycles.csv`, `rounds.csv` and `summary.json`, and prints a table. Exit code 0
+only if the wanted number of rounds were valid. `bench-report` rebuilds the
+last three files from the first three, with no hardware. `--no-load` uses an
+image that is already running; `--load-model` asks for the power-cycles around
+the model write. Keep the machine quiet during a run: the recorder busy-polls.
+
 ## Not done yet
 
 - The results log has been tested on files only, not in a real run.

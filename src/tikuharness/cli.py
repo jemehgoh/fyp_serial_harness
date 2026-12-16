@@ -1,4 +1,4 @@
-"""Command line: tikuharness {build,build-bench,ad2-check,load,load-model,reset,hello,image,check-data,sample,run,score,summary-csv}.
+"""Command line: tikuharness {build,build-bench,ad2-check,bench,bench-report,load,load-model,reset,hello,image,check-data,sample,run,score,summary-csv}.
 
 The full evaluation run (testcases, COCO, reports) belongs to the caller
 (Script 2); these commands cover bring-up and checking a board by hand.
@@ -75,6 +75,37 @@ def cmd_ad2_check(cfg, args) -> int:
     return run_check(cfg, rates, args.rounds, args.timeout,
                      args.port or cfg.port, log_path=log_path,
                      manifest=manifest, board=board)
+
+
+def cmd_bench(cfg, args) -> int:
+    from .bench import report as report_mod
+    from .bench.pipeline import run_bench
+    manifest = board_mod.read_manifest(args.manifest)
+    board_mod.require_bench_manifest(manifest)
+    if args.rounds < 1:
+        raise board_mod.BoardError("--rounds must be at least 1")
+    rate = float(args.rate) if args.rate else float(cfg.ad2_rate_hz)
+    out_dir = args.out or (Path(cfg.build_dir) / time.strftime(
+        "benchrun_%d_%%Y%%m%%d_%%H%%M%%S" % manifest["in_width"]))
+    summary = {}
+
+    def report(d):
+        summary.update(report_mod.write(d))
+        print(report_mod.format_table(summary))
+
+    res = run_bench(cfg, manifest, board_mod.Board(cfg), args.rounds, rate,
+                    out_dir, port=args.port or cfg.port,
+                    load_model=args.load_model, load=not args.no_load,
+                    retry=not args.no_retry, report=report)
+    print("run directory: %s" % res.out_dir)
+    return 0 if summary.get("result") == "PASS" else 1
+
+
+def cmd_bench_report(cfg, args) -> int:
+    from .bench import report as report_mod
+    s = report_mod.write(args.run_dir)
+    print(report_mod.format_table(s))
+    return 0 if s["result"] == "PASS" else 1
 
 
 def cmd_load(cfg, args) -> int:
@@ -340,6 +371,31 @@ def main(argv=None) -> int:
                    help="seconds to wait for each round (default %(default)s)")
     p.set_defaults(fn=cmd_ad2_check)
 
+    p = sub.add_parser("bench", help="run the pipeline bench: load the bench "
+                       "firmware, pulse TRIG, record the AD2, write the report")
+    p.add_argument("--manifest", type=Path, required=True,
+                   help="bench manifest from build-bench")
+    p.add_argument("--rounds", type=int, default=5,
+                   help="valid rounds wanted (default %(default)s)")
+    p.add_argument("--rate", type=float, help="AD2 sample rate in Hz "
+                   "(default: [bench] ad2_rate_hz)")
+    p.add_argument("--out", type=Path, help="run directory (default "
+                   "build/benchrun_<nn>_<time>)")
+    p.add_argument("--load-model", action="store_true",
+                   help="write the model to the NOR slot first (asks for "
+                   "power-cycles)")
+    p.add_argument("--no-load", action="store_true",
+                   help="the bench image is already running: skip the first "
+                   "load and the ready check")
+    p.add_argument("--no-retry", action="store_true",
+                   help="do not repeat a round lost to AD2 sample loss")
+    p.set_defaults(fn=cmd_bench)
+
+    p = sub.add_parser("bench-report", help="rebuild cycles.csv, rounds.csv "
+                       "and summary.json of a saved bench run (no hardware)")
+    p.add_argument("run_dir", type=Path)
+    p.set_defaults(fn=cmd_bench_report)
+
     p = sub.add_parser("load", help="load the harness firmware (not the model)")
     g = p.add_mutually_exclusive_group(required=True)
     g.add_argument("--image", type=Path)
@@ -431,10 +487,13 @@ def main(argv=None) -> int:
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(levelname)s %(name)s: %(message)s")
     cfg = HostConfig.load(args.config)
+    from .bench.ad2 import Ad2Error
+    from .bench.console import ConsoleError
+    from .bench.report import ReportError
     try:
         return args.fn(cfg, args)
     except (session_mod.HarnessError, board_mod.BoardError, RecordLogError,
-            DatasetError, OSError) as e:
+            DatasetError, Ad2Error, ConsoleError, ReportError, OSError) as e:
         # OSError includes serial.SerialException (port missing or busy).
         print("error: %s" % e, file=sys.stderr)
         return 1

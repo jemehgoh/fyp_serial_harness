@@ -235,6 +235,19 @@ class Recorder:
             return (np.concatenate(self._parts) if self._parts
                     else np.empty(0, EDGE_DTYPE))
 
+    def snapshot(self) -> RecordResult:
+        """Everything recorded so far, loss counters included (the recorder
+        keeps running).  Item 3 of step 7 judges a round with this."""
+        with self._lock:
+            return RecordResult(
+                edges=(np.concatenate(self._parts) if self._parts
+                       else np.empty(0, EDGE_DTYPE)),
+                rate_hz=self.rate_hz, samples=self._ex.index,
+                lost=self._lost, corrupt=self._corrupt_n,
+                gaps=list(self._ex.gaps),
+                corrupt_events=list(self._corrupt),
+                initial=dict(self._ex.initial or {}))
+
     def stop(self) -> RecordResult:
         if self._thread is None:
             raise Ad2Error("recorder not started")
@@ -250,12 +263,4 @@ class Recorder:
             raise Ad2Error("recorder thread did not stop")
         if self._error is not None:
             raise Ad2Error(f"recorder failed: {self._error}") from self._error
-        with self._lock:
-            return RecordResult(
-                edges=(np.concatenate(self._parts) if self._parts
-                       else np.empty(0, EDGE_DTYPE)),
-                rate_hz=self.rate_hz, samples=self._ex.index,
-                lost=self._lost, corrupt=self._corrupt_n,
-                gaps=list(self._ex.gaps),
-                corrupt_events=list(self._corrupt),
-                initial=dict(self._ex.initial or {}))
+        return self.snapshot()
