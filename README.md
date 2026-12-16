@@ -172,6 +172,25 @@ argument list and never through PowerShell, which strips embedded quotes.
   `n_features` and the required `build_flags`. `session.Expect.from_manifest`
   turns the manifest into the HELLO checks. `fw_git_sha` is not checked.
   Changing the flags causes a full rebuild of about 2.5 min.
+- **NPU memory layout** (`build` and `build-bench`). The firmware places a
+  model's working RAM and external activation RAM at bind time, but the PSRAM
+  areas it can use are sized by make variables. The harness reads what the
+  blob needs (`exec_ram_xip`, `ext_ram_bytes`, through the tikuOS packer) and
+  always sets `TIKU_NPU_EXEC_PSRAM=1`, plus `TIKU_NPU_EXT_PSRAM=1` with
+  `TIKU_HSPI_NPU_EXT_BYTES` (3 MB) when the model has external RAM. External
+  RAM can only go in that ext part: the NPU SRAM reservation starts with the
+  model's fixed pools, so without the ext part the bind fails with -6 (the
+  tiny 192 model, 576 KB). A model whose external RAM is larger than the ext
+  part is refused before anything is built. The chosen variables and sizes
+  go in the manifest (`make_vars`, `memory`), and are printed.
+- **`--make-var NAME=VALUE`** (repeatable) passes any make variable, and wins
+  over the layout choice, e.g. `--make-var TIKU_HSPI_NPU_EXT_BYTES=1048576`
+  for a smaller ext part. A setting that cannot bind is refused; one that may
+  not bind gets a warning. Make variables are passed on the make command
+  line, which the Makefile's flag guard fingerprints. `TIKU_*` variables in
+  the environment are not passed to make: the guard doesn't fingerprint them,
+  so an exported `TIKU_NPU_EXT_PSRAM=1` could link objects built with
+  different settings. A layout variable in `--extra-cflags` is refused.
 - **Load** (`tikuharness load --manifest …`) loads the firmware only: it
   resets the board over SWD into the boot ROM, then downloads and starts the
   image over USB DFU. DFU needs the USB1 cable and the boot switches in the

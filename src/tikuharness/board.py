@@ -12,6 +12,7 @@ import importlib.util
 import json
 import logging
 import os
+import re
 import subprocess
 import zlib
 from pathlib import Path
@@ -94,8 +95,34 @@ MODEL_HEADER = Path("arch/stm32n6/tiku_n6_model_manifest.h")
 MODEL_NAME = "network_rel.bin"        # the one name the firmware's store knows
 
 
+def _relpack(tiku_root: Path):
+    """The tikuOS packer (tools/npu/stm32n6_relpack.py), loaded as a module."""
+    packer = Path(tiku_root) / "tools" / "npu" / "stm32n6_relpack.py"
+    if not packer.exists():
+        raise BoardError("no %s; set paths.tiku_root in harness.toml" % packer)
+    spec = importlib.util.spec_from_file_location("stm32n6_relpack", packer)
+    relpack = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(relpack)
+    return relpack
+
+
+def model_meta(tiku_root: Path, model_blob: Path) -> dict:
+    """The blob's packer metadata in XIP mode: bytes, crc32, exec_ram_xip
+    (the working RAM), ext_ram_bytes (the external activation RAM), ...
+
+    The packer's own external-RAM limit is lifted here: memory_layout() checks
+    the external RAM against the ext part the build will actually have."""
+    relpack = _relpack(tiku_root)
+    try:
+        return relpack.validate(Path(model_blob).read_bytes(), "xip",
+                                max_ext_ram=1 << 32)
+    except ValueError as e:
+        raise BoardError("%s: %s" % (model_blob, e)) from None
+
+
 def write_model_header(tiku_root: Path, model_blob: Path,
-                       header: Optional[Path] = None) -> bool:
+                       header: Optional[Path] = None,
+                       meta: Optional[dict] = None) -> bool:
     """Make the firmware's compiled-in model manifest describe model_blob.
 
     The firmware checks the model in the NOR slot against the length and CRC in
@@ -103,20 +130,14 @@ def write_model_header(tiku_root: Path, model_blob: Path,
     anything else (model setup fails with an IO error, -10), so the header has
     to be that of the model being loaded.  It is written with the tikuOS
     packer's own validator and writer (tools/npu/stm32n6_relpack.py), in the
-    default XIP load mode.  Returns True if the file changed (the build then
-    recompiles what depends on it); an unchanged header is not touched."""
+    default XIP load mode.  meta is model_meta() of the blob, read here if not
+    given.  Returns True if the file changed (the build then recompiles what
+    depends on it); an unchanged header is not touched."""
     tiku_root = Path(tiku_root)
-    packer = tiku_root / "tools" / "npu" / "stm32n6_relpack.py"
     header = Path(header) if header else tiku_root / MODEL_HEADER
-    if not packer.exists():
-        raise BoardError("no %s; set paths.tiku_root in harness.toml" % packer)
-    spec = importlib.util.spec_from_file_location("stm32n6_relpack", packer)
-    relpack = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(relpack)
-    try:
-        meta = relpack.validate(Path(model_blob).read_bytes(), "xip")
-    except ValueError as e:
-        raise BoardError("%s: %s" % (model_blob, e)) from None
+    relpack = _relpack(tiku_root)
+    if meta is None:
+        meta = model_meta(tiku_root, model_blob)
     text = relpack.manifest_header(meta, MODEL_NAME)
     old = header.read_text(encoding="utf-8") if header.exists() else None
     if old == text:
@@ -127,6 +148,129 @@ def write_model_header(tiku_root: Path, model_blob: Path,
     log.info("wrote %s for model crc 0x%08x (%d bytes)", header,
              meta["crc32"], meta["bytes"])
     return True
+
+
+# --- NPU memory layout (make variables) --------------------------------------
+#
+# Where a model's RAM goes is decided by the firmware at bind time
+# (plan_exec_placement() in arch/stm32n6/tiku_npu_llaton.c), but the PSRAM
+# areas it can choose from are sized at build time by these make variables
+# (Makefile, near TIKU_NPU_EXEC_PSRAM):
+#   TIKU_NPU_EXEC_PSRAM      1 MB working-RAM part of the PSRAM NPU slot
+#   TIKU_NPU_EXT_PSRAM       the slot's ext part, for the external RAM
+#   TIKU_HSPI_NPU_EXT_BYTES  size of the ext part (default 3 MB)
+# The harness sets the first two on every build from the model (the external
+# RAM can go only in the ext part: the NPU SRAM reservation starts with the
+# model's fixed pools, so a bind there fails with -6) and passes them on the
+# make command line, which the Makefile's flag guard fingerprints; settings
+# from the environment are not, so they are not passed to make at all.
+MAKE_EXEC_PSRAM = "TIKU_NPU_EXEC_PSRAM"
+MAKE_EXT_PSRAM = "TIKU_NPU_EXT_PSRAM"
+MAKE_EXT_BYTES = "TIKU_HSPI_NPU_EXT_BYTES"
+LAYOUT_VARS = (MAKE_EXEC_PSRAM, MAKE_EXT_PSRAM, MAKE_EXT_BYTES)
+PSRAM_EXEC_BYTES = 1 << 20              # TIKU_HSPI_NPU_EXEC_BYTES
+DEFAULT_EXT_BYTES = 3 << 20             # the Makefile's TIKU_HSPI_NPU_EXT_BYTES
+# Set by build.sh itself, or carrying the -D flags: not for --make-var.
+RESERVED_MAKE_VARS = ("MCU", "BOARD", "STM32N6_CUBE", "EXTRA_CFLAGS")
+_MAKE_VAR_NAME = re.compile(r"[A-Z_][A-Z0-9_]*\Z")
+
+
+def _round32(n: int) -> int:
+    return (n + 31) & ~31
+
+
+def parse_make_vars(items) -> dict:
+    """--make-var KEY=VALUE items to a dict (a later KEY wins)."""
+    out = {}
+    for item in items or ():
+        key, sep, value = item.partition("=")
+        if not sep or not _MAKE_VAR_NAME.match(key):
+            raise BoardError("--make-var %r: expected NAME=VALUE with an "
+                             "upper-case make variable name" % item)
+        if key in RESERVED_MAKE_VARS:
+            raise BoardError("--make-var %s: set by build.sh (use "
+                             "--extra-cflags for -D flags)" % key)
+        if any(c.isspace() for c in value):
+            raise BoardError("--make-var %r: the value has white space" % item)
+        out[key] = value
+    return out
+
+
+def check_extra_cflags(extra_cflags: str) -> None:
+    """Refuse a -D for a layout variable: the Makefile adds its own -D for
+    each, and also uses them itself (MPU regions, the SRAM reservation)."""
+    for name in LAYOUT_VARS:
+        if re.search(r"-D\s*%s\b" % name, extra_cflags or ""):
+            raise BoardError("%s is a make variable, not a C flag: use "
+                             "--make-var %s=..." % (name, name))
+
+
+def _int_var(make_vars: dict, name: str, default: int) -> int:
+    value = make_vars.get(name)
+    if value is None:
+        return default
+    try:
+        return int(value, 0)
+    except ValueError:
+        raise BoardError("%s=%r is not a number" % (name, value)) from None
+
+
+def memory_layout(meta: dict, make_vars: Optional[dict] = None):
+    """Choose the NPU layout make variables for a model.
+
+    meta is model_meta() of the blob; make_vars the --make-var overrides,
+    which win.  Returns (make_vars, memory): every make variable to pass, the
+    layout ones included, and a summary for the build manifest.  Refuses a
+    layout the model cannot bind in; warns where the firmware would have to
+    fall back to the NPU SRAM reservation."""
+    out = dict(make_vars or {})
+    exec_bytes = int(meta["exec_ram_xip"])
+    ext_bytes = int(meta.get("ext_ram_bytes", 0))
+    exec_psram = _int_var(out, MAKE_EXEC_PSRAM, 1)
+    ext_psram = _int_var(out, MAKE_EXT_PSRAM,
+                         1 if ext_bytes and exec_psram else 0)
+    if exec_psram not in (0, 1) or ext_psram not in (0, 1):
+        raise BoardError("%s and %s take 0 or 1"
+                         % (MAKE_EXEC_PSRAM, MAKE_EXT_PSRAM))
+    if ext_psram and not exec_psram:
+        raise BoardError("%s=1 needs %s=1: the ext part is the upper part of "
+                         "the PSRAM NPU slot" % (MAKE_EXT_PSRAM, MAKE_EXEC_PSRAM))
+    out[MAKE_EXEC_PSRAM] = str(exec_psram)
+    out[MAKE_EXT_PSRAM] = str(ext_psram)
+    ext_part = 0
+    if ext_psram:
+        ext_part = _int_var(out, MAKE_EXT_BYTES, DEFAULT_EXT_BYTES)
+        if ext_part <= 0 or ext_part % 4096:
+            raise BoardError("%s=%d must be a positive multiple of 4096"
+                             % (MAKE_EXT_BYTES, ext_part))
+        out[MAKE_EXT_BYTES] = str(ext_part)
+        if _round32(ext_bytes) > ext_part:
+            raise BoardError(
+                "the model needs %d B of external RAM but the PSRAM ext part "
+                "is %d B (%s)" % (ext_bytes, ext_part, MAKE_EXT_BYTES))
+    elif MAKE_EXT_BYTES in out:
+        raise BoardError("%s without %s=1 has no effect"
+                         % (MAKE_EXT_BYTES, MAKE_EXT_PSRAM))
+    if ext_bytes and not ext_psram:
+        log.warning("the model needs %d B of external RAM and the build has "
+                    "no PSRAM ext part: it binds only if the NPU SRAM "
+                    "reservation has room beside the fixed pools (usually "
+                    "not: bind fails with -6)", ext_bytes)
+    exec_in_psram = bool(exec_psram) and _round32(exec_bytes) <= PSRAM_EXEC_BYTES
+    if exec_psram and not exec_in_psram:
+        log.warning("the model's working RAM (%d B) does not fit the %d B "
+                    "PSRAM part: the firmware falls back to the NPU SRAM "
+                    "reservation", exec_bytes, PSRAM_EXEC_BYTES)
+    memory = {"exec_ram_xip": exec_bytes, "ext_ram_bytes": ext_bytes,
+              "exec_in_psram": exec_in_psram,
+              "ext_in_psram": bool(ext_bytes) and bool(ext_psram),
+              "ext_part_bytes": ext_part}
+    return out, memory
+
+
+def make_var_args(make_vars: dict) -> list:
+    """KEY=VALUE arguments for build.sh, in a stable order."""
+    return ["%s=%s" % (k, make_vars[k]) for k in sorted(make_vars)]
 
 
 def read_manifest(path: Path | str) -> dict:
@@ -189,8 +333,18 @@ class Board:
 
     # --- running the scripts --------------------------------------------
 
-    def _run(self, script: str, *args: str) -> None:
+    def _run(self, script: str, *args: str, clean_env: bool = False) -> None:
         env = dict(os.environ, MSYSTEM=self.cfg.msystem, CHERE_INVOKING="1")
+        if clean_env:
+            # make reads its variables from the environment too, and the
+            # flag guard does not fingerprint those: a TIKU_* left in the
+            # shell would change a build without a trace.  Use --make-var.
+            dropped = sorted(k for k in env if k.upper().startswith("TIKU_"))
+            for k in dropped:
+                del env[k]
+            if dropped:
+                log.warning("not passing %s from the environment to make "
+                            "(use --make-var)", ", ".join(dropped))
         if self.cfg.stm32_cube:
             env["STM32N6_CUBE"] = self.cfg.stm32_cube
         cmd = [str(self.cfg.bash), "-l",
@@ -210,18 +364,22 @@ class Board:
     # --- build ----------------------------------------------------------
 
     def build(self, c_info: Path, model_blob: Path, out_dir: Optional[Path] = None,
-              max_det: Optional[int] = None, extra_cflags: str = "") -> dict:
+              max_det: Optional[int] = None, extra_cflags: str = "",
+              make_vars: Optional[dict] = None) -> dict:
         """Build the harness for this model and write the manifest.
 
         The firmware reads the model from the NOR slot at run time; only its
         CRC, max_det and the candidate buffer size (one slot per output row of
         this model, so the deployed list is always the start of the eval list)
         are compiled in.  A build is therefore tied to one input size.  The
-        firmware's model manifest header is rewritten from the blob first."""
+        firmware's model manifest header is rewritten from the blob first.
+        make_vars are --make-var overrides; the NPU memory layout is chosen
+        from the model (memory_layout())."""
         c_info, model_blob = Path(c_info), Path(model_blob)
         inp = model_input(c_info)
         crc = file_crc32(model_blob)
-        header_changed = write_model_header(self.cfg.tiku_root, model_blob)
+        header_changed, mvars, memory = self._prepare(model_blob, extra_cflags,
+                                                      make_vars)
         out_dir = Path(out_dir or self.cfg.build_dir / ("model_%08x" % crc))
         flags = ["-DHS_MODEL_CRC=0x%08XUL" % crc,
                  "-DEDGE_PP_MAX_CAND=%d" % inp["n_rows"]]
@@ -231,7 +389,7 @@ class Board:
         if extra_cflags:
             flags.append(extra_cflags)
         cflags = " ".join(flags)
-        self._make("harness", out_dir, cflags)
+        self._make("harness", out_dir, cflags, mvars)
         manifest = {
             "schema": 1,
             "created_utc": _dt.datetime.now(_dt.timezone.utc).isoformat(),
@@ -244,6 +402,8 @@ class Board:
             "n_features": 0,
             "build_flags": wire.BUILD_FLAG_HARNESS | wire.BUILD_FLAG_PROFILING,
             "extra_cflags": cflags,
+            "make_vars": mvars,
+            "memory": memory,
             "image": str((out_dir / "main.signed.bin").resolve()),
             "elf": str((out_dir / "main.elf").resolve()),
         }
@@ -252,16 +412,33 @@ class Board:
         self.image = Path(manifest["image"])
         return manifest
 
-    def _make(self, app: str, out_dir: Path, cflags: str) -> None:
+    def _prepare(self, model_blob: Path, extra_cflags: str,
+                 make_vars: Optional[dict]):
+        """Check the build settings against the model, then write the model
+        header: (header_changed, make_vars, memory).  Nothing is written if
+        the layout is refused."""
+        check_extra_cflags(extra_cflags)
+        meta = model_meta(self.cfg.tiku_root, model_blob)
+        mvars, memory = memory_layout(meta, make_vars)
+        log.info("NPU layout: %s (working RAM %d B, external RAM %d B)",
+                 " ".join(make_var_args(mvars)), memory["exec_ram_xip"],
+                 memory["ext_ram_bytes"])
+        changed = write_model_header(self.cfg.tiku_root, model_blob, meta=meta)
+        return changed, mvars, memory
+
+    def _make(self, app: str, out_dir: Path, cflags: str,
+              make_vars: Optional[dict] = None) -> None:
         self._run("build.sh", self.cfg.tiku_root.as_posix(),
-                  Path(out_dir).resolve().as_posix(), app, cflags)
+                  Path(out_dir).resolve().as_posix(), app, cflags,
+                  *make_var_args(make_vars or {}), clean_env=True)
 
     def build_bench(self, c_info: Path, model_blob: Path,
                     runs: int = DEFAULT_BENCH_RUNS,
                     period_ms: int = DEFAULT_BENCH_PERIOD_MS,
                     keep_stream: bool = False,
                     out_dir: Optional[Path] = None,
-                    extra_cflags: str = "") -> dict:
+                    extra_cflags: str = "",
+                    make_vars: Optional[dict] = None) -> dict:
         """Build the pipeline bench firmware (edge_bench_plan.md) and write
         its manifest.
 
@@ -269,7 +446,8 @@ class Board:
         only the model header (checked by the firmware against the NOR copy)
         and the bench settings are compiled in.  The harness's HS_* and
         EDGE_PP_* flags are not passed: the bench uses the postprocessing
-        defaults, like edge_detect."""
+        defaults, like edge_detect.  make_vars and the memory layout as for
+        build()."""
         c_info, model_blob = Path(c_info), Path(model_blob)
         inp = model_input(c_info)
         if not BENCH_MIN_NN <= inp["in_width"] <= BENCH_MAX_NN:
@@ -279,13 +457,14 @@ class Board:
                 % (BENCH_MIN_NN, BENCH_MAX_NN, inp["in_width"]))
         flags = bench_flags(runs, period_ms, keep_stream, inp["in_width"])
         crc = file_crc32(model_blob)
-        header_changed = write_model_header(self.cfg.tiku_root, model_blob)
+        header_changed, mvars, memory = self._prepare(model_blob, extra_cflags,
+                                                      make_vars)
         out_dir = Path(out_dir or self.cfg.build_dir
                        / ("bench_%d_%08x" % (inp["in_width"], crc)))
         if extra_cflags:
             flags.append(extra_cflags)
         cflags = " ".join(flags)
-        self._make(BENCH_APP, out_dir, cflags)
+        self._make(BENCH_APP, out_dir, cflags, mvars)
         manifest = {
             "schema": 1,
             "app": BENCH_APP,
@@ -298,6 +477,8 @@ class Board:
             "bench": {"runs": runs, "period_ms": period_ms,
                       "keep_stream": bool(keep_stream)},
             "extra_cflags": cflags,
+            "make_vars": mvars,
+            "memory": memory,
             "image": str((out_dir / "main.signed.bin").resolve()),
             "elf": str((out_dir / "main.elf").resolve()),
         }

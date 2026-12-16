@@ -116,9 +116,11 @@ class _FakeBoard(board.Board):
         cfg.tiku_root, cfg.build_dir = Path(root), Path(build_dir)
         super().__init__(cfg)
         self.calls = []
+        self.run_kw = []
 
-    def _run(self, script, *args):
+    def _run(self, script, *args, **kw):
         self.calls.append((script, args))
+        self.run_kw.append(kw)
 
 
 class BenchFlagsTest(unittest.TestCase):
@@ -161,6 +163,11 @@ class BuildTest(unittest.TestCase):
         self.info = d / "network_c_info.json"
         self.board = _FakeBoard(d / "root", d / "build")
         p = mock.patch.object(board, "write_model_header", return_value=True)
+        self.header = p.start()
+        self.addCleanup(p.stop)
+        self.meta = {"exec_ram_xip": 320192, "ext_ram_bytes": 0}
+        p = mock.patch.object(board, "model_meta",
+                              side_effect=lambda root, blob: dict(self.meta))
         p.start()
         self.addCleanup(p.stop)
 
@@ -183,6 +190,9 @@ class BuildTest(unittest.TestCase):
                          "-DEDGE_BENCH_FORCE_TIMEOUT_ROUND=1U")
         self.assertNotIn("HS_", args[3])
         self.assertNotIn("EDGE_PP_", args[3])
+        self.assertEqual(args[4:], ("TIKU_NPU_EXEC_PSRAM=1",
+                                    "TIKU_NPU_EXT_PSRAM=0"))
+        self.assertEqual(self.board.run_kw[0], {"clean_env": True})
         saved = board.read_manifest(out / board.BENCH_MANIFEST_NAME)
         self.assertEqual(saved, m)
         board.require_bench_manifest(saved)
@@ -229,6 +239,170 @@ class BuildTest(unittest.TestCase):
         self.assertEqual(args[2], "harness")
         self.assertEqual(args[3], "-DHS_MODEL_CRC=0x%08XUL -DEDGE_PP_MAX_CAND=756"
                          % zlib.crc32(b"model"))
+        self.assertEqual(args[4:], ("TIKU_NPU_EXEC_PSRAM=1",
+                                    "TIKU_NPU_EXT_PSRAM=0"))
+
+    def test_ext_model_gets_the_ext_part(self):
+        self.write_info(192)
+        self.meta["ext_ram_bytes"] = 589824
+        for name, call in (
+                ("bench", lambda out: self.board.build_bench(
+                    self.info, self.blob, out_dir=out)),
+                ("harness", lambda out: self.board.build(
+                    self.info, self.blob, out_dir=out))):
+            with self.subTest(name):
+                out = Path(self.tmp.name) / ("ext_" + name)
+                out.mkdir()
+                self.board.calls.clear()
+                m = call(out)
+                _, args = self.board.calls[0]
+                self.assertEqual(args[4:], ("TIKU_HSPI_NPU_EXT_BYTES=3145728",
+                                            "TIKU_NPU_EXEC_PSRAM=1",
+                                            "TIKU_NPU_EXT_PSRAM=1"))
+                self.assertEqual(m["make_vars"], {
+                    "TIKU_NPU_EXEC_PSRAM": "1", "TIKU_NPU_EXT_PSRAM": "1",
+                    "TIKU_HSPI_NPU_EXT_BYTES": "3145728"})
+                self.assertEqual(m["memory"], {
+                    "exec_ram_xip": 320192, "ext_ram_bytes": 589824,
+                    "exec_in_psram": True, "ext_in_psram": True,
+                    "ext_part_bytes": 3145728})
+
+    def test_make_vars_are_passed_and_recorded(self):
+        self.write_info(192)
+        out = Path(self.tmp.name) / "mv"
+        out.mkdir()
+        m = self.board.build_bench(self.info, self.blob, out_dir=out,
+                                   make_vars={"TIKU_PROF_ENABLE": "1"})
+        _, args = self.board.calls[0]
+        self.assertIn("TIKU_PROF_ENABLE=1", args[4:])
+        self.assertEqual(board.read_manifest(out / board.BENCH_MANIFEST_NAME)
+                         ["make_vars"]["TIKU_PROF_ENABLE"], "1")
+
+    def test_a_refused_layout_builds_nothing(self):
+        self.write_info(192)
+        self.meta["ext_ram_bytes"] = 4 << 20       # over the 3 MB ext part
+        with self.assertRaises(board.BoardError):
+            self.board.build_bench(self.info, self.blob)
+        with self.assertRaises(board.BoardError):
+            self.board.build(self.info, self.blob)
+        self.meta["ext_ram_bytes"] = 0
+        with self.assertRaises(board.BoardError):
+            self.board.build_bench(self.info, self.blob,
+                                   extra_cflags="-DTIKU_NPU_EXT_PSRAM=1")
+        self.assertEqual(self.board.calls, [])
+        self.header.assert_not_called()
+
+
+class LayoutTest(unittest.TestCase):
+    EXT = 589824            # the tiny 192 model's external RAM
+
+    def layout(self, ext=0, exec_ram=320192, **make_vars):
+        return board.memory_layout(
+            {"exec_ram_xip": exec_ram, "ext_ram_bytes": ext}, make_vars)
+
+    def test_no_ext_ram(self):
+        v, m = self.layout()
+        self.assertEqual(v, {"TIKU_NPU_EXEC_PSRAM": "1",
+                             "TIKU_NPU_EXT_PSRAM": "0"})
+        self.assertTrue(m["exec_in_psram"])
+        self.assertFalse(m["ext_in_psram"])
+        self.assertEqual(m["ext_part_bytes"], 0)
+
+    def test_ext_ram_turns_the_ext_part_on(self):
+        v, m = self.layout(self.EXT)
+        self.assertEqual(v["TIKU_NPU_EXT_PSRAM"], "1")
+        self.assertEqual(v["TIKU_HSPI_NPU_EXT_BYTES"], str(3 << 20))
+        self.assertTrue(m["ext_in_psram"])
+
+    def test_ext_part_size(self):
+        v, m = self.layout(self.EXT, TIKU_HSPI_NPU_EXT_BYTES="0x100000")
+        self.assertEqual(v["TIKU_HSPI_NPU_EXT_BYTES"], "1048576")
+        self.assertEqual(m["ext_part_bytes"], 1 << 20)
+        for bad in ("524288", "1000", "0", "-4096", "lots"):
+            with self.subTest(bad), self.assertRaises(board.BoardError):
+                self.layout(self.EXT, TIKU_HSPI_NPU_EXT_BYTES=bad)
+        with self.assertRaises(board.BoardError):
+            self.layout((3 << 20) + 1)
+
+    def test_overrides(self):
+        with self.assertLogs(board.log, "WARNING"):
+            v, m = self.layout(self.EXT, TIKU_NPU_EXT_PSRAM="0")
+        self.assertEqual(v["TIKU_NPU_EXT_PSRAM"], "0")
+        self.assertNotIn("TIKU_HSPI_NPU_EXT_BYTES", v)
+        self.assertFalse(m["ext_in_psram"])
+        v, m = self.layout(TIKU_NPU_EXT_PSRAM="1")   # allowed, unused
+        self.assertEqual(v["TIKU_NPU_EXT_PSRAM"], "1")
+        self.assertFalse(m["ext_in_psram"])
+        with self.assertLogs(board.log, "WARNING"):
+            v, m = self.layout(self.EXT, TIKU_NPU_EXEC_PSRAM="0")
+        self.assertEqual(v, {"TIKU_NPU_EXEC_PSRAM": "0",
+                             "TIKU_NPU_EXT_PSRAM": "0"})
+        self.assertFalse(m["exec_in_psram"])
+
+    def test_refused_overrides(self):
+        for kw in ({"TIKU_NPU_EXEC_PSRAM": "0", "TIKU_NPU_EXT_PSRAM": "1"},
+                   {"TIKU_NPU_EXT_PSRAM": "2"},
+                   {"TIKU_NPU_EXEC_PSRAM": "yes"},
+                   {"TIKU_HSPI_NPU_EXT_BYTES": "1048576"}):
+            with self.subTest(kw), self.assertRaises(board.BoardError):
+                self.layout(**kw)
+
+    def test_big_working_ram_falls_back(self):
+        with self.assertLogs(board.log, "WARNING"):
+            _, m = self.layout(exec_ram=(1 << 20) + 1)
+        self.assertFalse(m["exec_in_psram"])
+
+    def test_parse_make_vars(self):
+        self.assertEqual(board.parse_make_vars(
+            ["A=1", "TIKU_X=a=b", "A=2", "EMPTY="]),
+            {"A": "2", "TIKU_X": "a=b", "EMPTY": ""})
+        self.assertEqual(board.parse_make_vars(None), {})
+        for bad in ("NOEQ", "lower=1", "1X=1", "=1", "A=b c",
+                    "EXTRA_CFLAGS=-DX", "MCU=stm32n6"):
+            with self.subTest(bad), self.assertRaises(board.BoardError):
+                board.parse_make_vars([bad])
+
+    def test_extra_cflags_check(self):
+        board.check_extra_cflags("-DEDGE_BENCH_RUNS=1U -DTIKU_NPU_EXT_PSRAMX=1")
+        board.check_extra_cflags("")
+        for bad in ("-DTIKU_NPU_EXT_PSRAM=1", "-D TIKU_NPU_EXEC_PSRAM=0",
+                    "-DA=1 -DTIKU_HSPI_NPU_EXT_BYTES=4096UL"):
+            with self.subTest(bad), self.assertRaises(board.BoardError):
+                board.check_extra_cflags(bad)
+
+
+class CleanEnvTest(unittest.TestCase):
+    def test_tiku_vars_are_not_passed_to_make(self):
+        import unittest.mock as mock
+        from tikuharness.config import HostConfig
+        b = board.Board(HostConfig())
+        done = mock.Mock(returncode=0, stdout="")
+        with mock.patch.dict(os.environ, {"TIKU_NPU_EXT_PSRAM": "1",
+                                          "tiku_lower": "x", "KEEP_ME": "1"}), \
+                mock.patch.object(board.subprocess, "run",
+                                  return_value=done) as run:
+            with self.assertLogs(board.log, "WARNING"):
+                b._run("build.sh", "a", clean_env=True)
+            env = run.call_args.kwargs["env"]
+            self.assertNotIn("TIKU_NPU_EXT_PSRAM", env)
+            self.assertNotIn("tiku_lower", env)
+            self.assertEqual(env["KEEP_ME"], "1")
+            b._run("load.sh", "a")
+            self.assertEqual(run.call_args.kwargs["env"]["TIKU_NPU_EXT_PSRAM"],
+                             "1")
+
+
+@unittest.skipUnless((TIKU_ROOT / "tools" / "npu" / "stm32n6_relpack.py").exists()
+                     and (DATA / "st_yolodv2tiny_192" / "network_rel.bin").exists(),
+                     "no relpack or the tiny 192 model")
+class RealLayoutTest(unittest.TestCase):
+    def test_tiny_192_needs_the_ext_part(self):
+        meta = board.model_meta(TIKU_ROOT,
+                                DATA / "st_yolodv2tiny_192" / "network_rel.bin")
+        self.assertEqual(meta["ext_ram_bytes"], 589824)
+        v, m = board.memory_layout(meta)
+        self.assertEqual(v["TIKU_NPU_EXT_PSRAM"], "1")
+        self.assertTrue(m["exec_in_psram"] and m["ext_in_psram"])
 
 
 if __name__ == "__main__":
