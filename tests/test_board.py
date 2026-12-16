@@ -129,6 +129,14 @@ class BenchFlagsTest(unittest.TestCase):
         self.assertEqual(board.bench_flags(100, 1000, False)[2],
                          "-DEDGE_BENCH_KEEP_STREAMING=0")
 
+    def test_period_warning_scales_with_size(self):
+        self.assertEqual(board.warn_bench_period_ms(192), 250)
+        self.assertEqual(board.warn_bench_period_ms(320), 695)
+        with self.assertLogs(board.log, "WARNING"):
+            board.bench_flags(10, 500, False, 320)
+        with self.assertNoLogs(board.log, "WARNING"):
+            board.bench_flags(10, 500, False, 192)
+
     def test_refuses(self):
         for runs, period in ((0, 1000), (board.MAX_BENCH_RUNS + 1, 1000),
                              (10, 0), (10, board.MAX_BENCH_PERIOD_MS + 1)):
@@ -193,10 +201,22 @@ class BuildTest(unittest.TestCase):
         m = self.board.build_bench(self.info, self.blob)
         self.assertEqual(Path(m["image"]).parent, out.resolve())
 
+    def test_supported_sizes(self):
+        for size in (192, 256, 320):
+            self.write_info(size)
+            out = Path(self.tmp.name) / ("out%d" % size)
+            out.mkdir()
+            m = self.board.build_bench(self.info, self.blob, out_dir=out)
+            self.assertEqual((m["in_width"], m["n_rows"]),
+                             (size, board.edge_pp_rows(size)))
+        self.assertEqual(len(self.board.calls), 3)
+
     def test_other_sizes_refused(self):
-        self.write_info(320)
-        with self.assertRaises(board.BoardError):
-            self.board.build_bench(self.info, self.blob)
+        # 160: below the Pipe1 8x downsize limit; 352: above the frame buffer.
+        for size in (board.BENCH_MIN_NN - 32, board.BENCH_MAX_NN + 32):
+            self.write_info(size)
+            with self.assertRaises(board.BoardError):
+                self.board.build_bench(self.info, self.blob)
         self.assertEqual(self.board.calls, [])
 
     def test_harness_build_is_unchanged(self):

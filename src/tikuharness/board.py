@@ -136,7 +136,12 @@ def read_manifest(path: Path | str) -> dict:
 
 BENCH_APP = "edge-bench"
 BENCH_MANIFEST_NAME = "manifest.json"
-BENCH_SUPPORTED_NN = (192,)         # the camera pipe is fixed until step 8
+# Model sides the camera pipe supports (edge_pipeline.h): NN_MIN_SIZE (the
+# Pipe1 8x downsize limit from the 1536 crop) to EDGE_NN_MAX_SIZE (the frame
+# buffer), in steps of 32 (edge_pp_rows enforces those).  The firmware reads
+# the side from the model and refuses others at boot (code -24).
+BENCH_MIN_NN = 192
+BENCH_MAX_NN = 320
 DEFAULT_BENCH_RUNS = 100
 DEFAULT_BENCH_PERIOD_MS = 1000
 MAX_BENCH_RUNS = 100_000
@@ -144,17 +149,27 @@ MAX_BENCH_PERIOD_MS = 600_000
 WARN_BENCH_PERIOD_MS = 250          # about the slowest 192 cycle plus margin
 
 
-def bench_flags(runs: int, period_ms: int, keep_stream: bool) -> list:
+def warn_bench_period_ms(size: int = BENCH_MIN_NN) -> int:
+    """The period below which a cycle may outlast it.  Measured at 192; other
+    sizes scale it by area (preprocessing and the NPU grow about with the
+    pixel count), an estimate until a run at that size replaces it."""
+    return -(-WARN_BENCH_PERIOD_MS * size * size
+             // (BENCH_MIN_NN * BENCH_MIN_NN))
+
+
+def bench_flags(runs: int, period_ms: int, keep_stream: bool,
+                size: int = BENCH_MIN_NN) -> list:
     """The -D settings of the bench firmware (EDGE_BENCH_* in the app)."""
     if not 1 <= runs <= MAX_BENCH_RUNS:
         raise BoardError("runs %r is outside 1..%d" % (runs, MAX_BENCH_RUNS))
     if not 1 <= period_ms <= MAX_BENCH_PERIOD_MS:
         raise BoardError("period_ms %r is outside 1..%d"
                          % (period_ms, MAX_BENCH_PERIOD_MS))
-    if period_ms < WARN_BENCH_PERIOD_MS:
-        log.warning("period_ms %d is below %d: a cycle may outlast the "
-                    "period and be counted as skipped", period_ms,
-                    WARN_BENCH_PERIOD_MS)
+    warn = warn_bench_period_ms(size)
+    if period_ms < warn:
+        log.warning("period_ms %d is below %d (for a %d model): a cycle may "
+                    "outlast the period and be counted as skipped", period_ms,
+                    warn, size)
     return ["-DEDGE_BENCH_RUNS=%dU" % runs,
             "-DEDGE_BENCH_PERIOD_MS=%dU" % period_ms,
             "-DEDGE_BENCH_KEEP_STREAMING=%d" % (1 if keep_stream else 0)]
@@ -256,13 +271,13 @@ class Board:
         EDGE_PP_* flags are not passed: the bench uses the postprocessing
         defaults, like edge_detect."""
         c_info, model_blob = Path(c_info), Path(model_blob)
-        flags = bench_flags(runs, period_ms, keep_stream)
         inp = model_input(c_info)
-        if inp["in_width"] not in BENCH_SUPPORTED_NN:
+        if not BENCH_MIN_NN <= inp["in_width"] <= BENCH_MAX_NN:
             raise BoardError(
-                "the bench camera pipe is fixed at %s; this model is %d "
-                "(size-agnostic pipe: edge_bench_plan.md step 8)"
-                % ("/".join(map(str, BENCH_SUPPORTED_NN)), inp["in_width"]))
+                "the bench camera pipe takes model sides %d..%d; this model "
+                "is %d (EDGE_NN_MAX_SIZE in edge_pipeline.h sets the top)"
+                % (BENCH_MIN_NN, BENCH_MAX_NN, inp["in_width"]))
+        flags = bench_flags(runs, period_ms, keep_stream, inp["in_width"])
         crc = file_crc32(model_blob)
         header_changed = write_model_header(self.cfg.tiku_root, model_blob)
         out_dir = Path(out_dir or self.cfg.build_dir
